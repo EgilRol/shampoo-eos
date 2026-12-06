@@ -1,0 +1,6 @@
+logs/*
+!logs/.gitkeep
+figures/
+__pycache__/
+*.pyc
+.pytest_cache/

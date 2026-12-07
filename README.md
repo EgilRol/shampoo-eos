@@ -159,9 +159,7 @@ classes, 500 per class, 10 outputs; smaller learning rates relative to the step-
 sharpening brings the runs to the edge of stability; 3000 updates; $\beta \in \{0.9, 0.95, 0.99\}$;
 curvature every 10 updates. Step-0 values from `calibrate.py` (CPU): $\lambda_{\max}(H_0) = 28.84$,
 $\lambda_{\max}(S_0) = 9886$. GD $\eta \in \{0.017, 0.035, 0.052, 0.066\}$, EMA $\eta \in \{1,2,4,8\} \times 10^{-5}$.
-Frozen runs take $P$ from EMA $\beta = 0.99$, $\eta = 8 \times 10^{-5}$ at $t = 1500$ and set
-$\eta = \text{target} / \lambda_{\max}(S_0)$ in-job for targets 0.1, 0.2, 0.4, 0.8. `bash submit_5k.sh` submits
-all 20 tasks; the frozen ones wait for the source via a Slurm dependency.
+Submit with `sbatch sweep_5k.sh` (16 tasks).
 
 ## Reproducing
 
@@ -197,7 +195,7 @@ OUTPUT_ROOT=/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/gpu_che
   sbatch --array=3,15 --time=00:20:00 sweep.sh
 sbatch sweep.sh                  # 16 tasks x 1000 updates
 STEPS=3000 sbatch sweep.sh       # later: extends every run from its 1000-update checkpoint
-bash submit_5k.sh                # 5k-example Cohen-style sweep: GD, EMA x 3 betas, frozen (one command)
+sbatch sweep_5k.sh               # 5k-example Cohen-style sweep: GD, EMA x 3 betas
 sbatch sweep_frozen.sh           # frozen P from EMA lr 1e-4 at t=500 (needs that sweep run); SRC_RUN/SRC_STEP to change
 $PY plot.py --root /n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/runs --name sweep_1000
 

@@ -249,7 +249,8 @@ def main(cfg: AblationConfig):
     checks["passed"] = bool(checks["diagnostics_trajectory_bitwise_equal"] and same_rows and checks["diagnostics_status_equal"]
                             and max_sum_err < 1e-10
                             and all(v is not None and v == 0.0 for v in checks["hyp_step0_vs_ablated_run_rel_err"].values()))
-    write_json(run_dir / "status.json", dict(status="completed", variants=statuses, checks=checks,
+    write_json(run_dir / "status.json", dict(status="completed" if checks["passed"] else "checks_failed",
+                                             variants=statuses, checks=checks,
                                              utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     print(f"  checks: {json.dumps(checks)}", flush=True)
     if not checks["passed"]:

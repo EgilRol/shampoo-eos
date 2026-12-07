@@ -36,8 +36,12 @@ def read_jsonl(path):
 def load(run_dir):
     info = json.loads((run_dir / "run_info.json").read_text())
     status = json.loads((run_dir / "status.json").read_text()) if (run_dir / "status.json").exists() else {}
+    method = info["numerics"]["optimizer"]
+    if info["numerics"].get("frozen"):  # one column per frozen source and step
+        fr = info["numerics"]["frozen"]
+        method = f"frozen P from\n{fr['source_run_id']} t={fr['source_step']}"
     return dict(dir=run_dir, id=run_dir.name, info=info, status=status, lr=info["numerics"]["lr"],
-                method=info["numerics"]["optimizer"], m=read_jsonl(run_dir / "metrics.jsonl"),
+                method=method, m=read_jsonl(run_dir / "metrics.jsonl"),
                 c=read_jsonl(run_dir / "curvature.jsonl"))
 
 

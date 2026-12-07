@@ -138,6 +138,19 @@ See `figures/pilot_scan_500/` (outputs in `/n/netscratch/kempner_sham_lab/Everyo
   against $\lambda_{\max}(H_0)=23$. Conclusions about the value 2 should be checked at another `--opt.ridge-rel`.
 - Held-out accuracy ~0.38–0.43 against 1.0 on the training set (1,000 examples, as expected).
 
+## Frozen-preconditioner variant
+
+`--opt.variant frozen --opt.frozen-from <source run> --opt.frozen-step t` trains from the same $w_0$ with
+$P$ fixed to the source's $P_t$: the exact $L_t, R_t$ that produced the source's update $t$ (replayed
+from the latest checkpoint at or before $t$, plus that step's gradient) and the source's ridges. Then
+$S_t=P^{1/2}H_tP^{1/2}$ with constant $P$, i.e. preconditioned GD, where the classic threshold 2 applies
+exactly. The source run id, step, replay checkpoint, factor hash and $\|P\|_{op}$ per layer are in
+`run_info.json` under `numerics.frozen`. Launcher: `sweep_frozen.sh` (default source EMA $\eta=10^{-4}$
+at $t=500$, where $\lambda_{\max}(S_0)=6.25\times10^4$; grid $\eta\in\{5,10,20,30\}\times10^{-6}$).
+Replay code is shared with `analyze.py` (`replay.py`). Checked on CPU only: factors equal
+$\beta L_{500}^{\text{ckpt}}+(1-\beta)G_{500}G_{500}^\top$ to $2\times10^{-16}$ and stay constant across
+checkpoints and resume; `analyze.py` reproduces online eigenvalues for frozen and EMA runs.
+
 ## Reproducing
 
 ```bash
@@ -172,6 +185,7 @@ OUTPUT_ROOT=/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/gpu_che
   sbatch --array=3,15 --time=00:20:00 sweep.sh
 sbatch sweep.sh                  # 16 tasks x 1000 updates
 STEPS=3000 sbatch sweep.sh       # later: extends every run from its 1000-update checkpoint
+sbatch sweep_frozen.sh           # frozen P from EMA lr 1e-4 at t=500 (needs that sweep run); SRC_RUN/SRC_STEP to change
 $PY plot.py --root /n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/runs --name sweep_1000
 
 # Offline curvature at every step of a window (replays from the nearest checkpoint). Replay on the platform

@@ -5,6 +5,9 @@ For a layer W in R^{m x d} (bias as last column) with full-batch gradient G_t:
     instantaneous: L_t = A_t                          R_t = D_t
     accumulated:   L_t = sum_{s<=t} A_s               R_t = sum_{s<=t} D_s
     ema:           L_t = beta L_{t-1} + (1-beta) A_t,  L_0 = A_0 (no bias correction); R likewise
+    frozen:        L_t = L*, R_t = R* for every t: the statistics a source Shampoo run used for its update
+                   at step frozen_step (including that step's gradient), with the source's ridges, so the
+                   frozen P equals the source's P_{frozen_step} exactly (replay.frozen_factors)
     W_{t+1} = W_t - lr * (L_t + dL I)^{-1/2} G_t (R_t + dR I)^{-1/2}
 The current gradient enters the statistics before the update. Standard Shampoo uses exponent 1/4;
 this experiment deliberately uses 1/2 (EXPONENT), matching the theory. No grafting, momentum or
@@ -89,12 +92,14 @@ def _power(Q, evals, ridge, p):
 @dataclass(frozen=True)
 class Shampoo:
     lr: float
-    variant: Literal["instantaneous", "accumulated", "ema"] = "ema"
+    variant: Literal["instantaneous", "accumulated", "ema", "frozen"] = "ema"
     beta: float = 0.99
     ridge_rel: float = 1e-4
     ridge_left: float | None = None   # explicit dL for every layer, overriding ridge_rel
     ridge_right: float | None = None  # explicit dR for every layer
     ridge_floor: float = 1e-30
+    frozen_from: str | None = None  # frozen: source run directory
+    frozen_step: int = 0            # frozen: source step t whose L_t, R_t (and P_t) are used
     name = "shampoo"
 
     def __post_init__(self):
@@ -102,9 +107,22 @@ class Shampoo:
             raise ValueError("EMA Shampoo needs 0 < beta < 1")
         if self.ridge_rel <= 0 and (self.ridge_left is None or self.ridge_right is None):
             raise ValueError("ridge_rel must be positive unless both ridges are given explicitly")
+        if (self.variant == "frozen") != (self.frozen_from is not None):
+            raise ValueError("frozen_from is required by, and only allowed for, the frozen variant")
+        if self.variant == "frozen" and (self.ridge_left is not None or self.ridge_right is not None):
+            raise ValueError("the frozen variant takes its ridges from the source run")
 
-    def init(self, params, grads0):
-        """Zero statistics and the fixed ridges, computed from the step-0 gradient G_0."""
+    def init(self, params, grads0, frozen=None):
+        """Zero statistics and the fixed ridges, computed from the step-0 gradient G_0. For the frozen
+        variant, frozen = dict(L, R, ridge_L, ridge_R, ridge_fallback) from the source run."""
+        if self.variant == "frozen":
+            if frozen is None:
+                raise ValueError("the frozen variant needs the source factors (replay.initial_state)")
+            return ShampooState(
+                count=jnp.array(0, jnp.int32), L=[jnp.asarray(M) for M in frozen["L"]],
+                R=[jnp.asarray(M) for M in frozen["R"]], ridge_L=jnp.asarray(frozen["ridge_L"]),
+                ridge_R=jnp.asarray(frozen["ridge_R"]), ridge_fallback=jnp.asarray(frozen["ridge_fallback"]),
+                prev_update=jax.tree.map(jnp.zeros_like, params))
         def ridge(M, n, explicit):
             if explicit is not None:
                 return jnp.asarray(explicit, M.dtype), jnp.array(False)
@@ -123,6 +141,8 @@ class Shampoo:
             prev_update=jax.tree.map(jnp.zeros_like, params))
 
     def _accumulate(self, old, new, count):
+        if self.variant == "frozen":
+            return old
         if self.variant == "instantaneous":
             return new
         if self.variant == "accumulated":

@@ -16,6 +16,9 @@ Checkpoints (ckpts/<step>.npz, written atomically) hold the iterate w_step, the 
   selection `data.selection_seed`, and eigensolver start vectors fold the step into `seed`.
 Resume with --load-checkpoint <run>/ckpts/<step>.npz; `steps` may grow (e.g. 1000 -> 3000), any other
   config change is refused. Rows at or after the resumed step are dropped and regenerated.
+Frozen Shampoo (--opt.variant frozen --opt.frozen-from <source run> --opt.frozen-step t): a fresh run
+  replays the source to step t and uses its L_t, R_t and ridges as a fixed preconditioner from w_0 on;
+  the source and the factors' hash are recorded in run_info.json (numerics.frozen).
 Divergence (non-finite or > max_loss training loss) and numerical failure (non-finite update) end the
   run with status.json recording the step and reason; exit code 0, so outcomes are never silently lost.
 """
@@ -30,7 +33,7 @@ import platform
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
 from typing import Annotated, Union
 
@@ -46,6 +49,7 @@ from curvature import Curvature, EigConfig
 from data import Cifar4
 from model import MLP, evaluate, loss_and_grad
 from opt import EXPONENT, GD, Shampoo, describe
+from replay import frozen_placeholder, initial_state, is_frozen
 
 REPO = Path(__file__).resolve().parent
 Optimizer = Union[Annotated[GD, subcommand("gd")], Annotated[Shampoo, subcommand("shampoo")]]
@@ -135,12 +139,19 @@ def truncate_jsonl(path, start):
 
 
 def main(cfg: TrainConfig):
+    if is_frozen(cfg.opt):
+        cfg = replace(cfg, opt=replace(cfg.opt, frozen_from=str(Path(cfg.opt.frozen_from).resolve())))
     opt, model = cfg.opt, cfg.model
     if model.d_in != 3 * cfg.data.resize ** 2 or model.d_out != len(cfg.data.classes):
         raise ValueError("model input/output sizes must match the data")
     if min(cfg.steps, cfg.eig_every, cfg.ckpt_every) <= 0:
         raise ValueError("steps, eig_every and ckpt_every must be positive")
-    run_id = cfg.run_id or f"{describe(opt)}-lr{opt.lr:g}-seed{cfg.seed}"
+    if cfg.run_id:
+        run_id = cfg.run_id
+    elif is_frozen(opt):
+        run_id = f"shampoo-frozen-from-{Path(opt.frozen_from).name}-t{opt.frozen_step}-lr{opt.lr:g}-seed{cfg.seed}"
+    else:
+        run_id = f"{describe(opt)}-lr{opt.lr:g}-seed{cfg.seed}"
     run_dir = Path(cfg.output_root) / run_id
     ckpt_dir, vec_dir = run_dir / "ckpts", run_dir / "eigvecs"
     load_path = Path(cfg.load_checkpoint) if cfg.load_checkpoint else None
@@ -192,9 +203,14 @@ def main(cfg: TrainConfig):
     measure_S = not (isinstance(opt, GD) and not opt.mup)  # GD with P_t = I: S_t = H_t
     measure_H = cfg.raw_hessian or not measure_S
 
-    def fresh_state():
+    frozen_info = None
+
+    def fresh_state(frozen=None):
+        nonlocal frozen_info
         _, g0, _ = grad_fn(params0, X, Y)
-        return dict(params=params0, opt=opt.init(params0, g0), warm=dict(H=no_vecs, S=no_vecs),
+        opt_state, info = initial_state(opt, model, params0, g0, cfg_dict, frozen)
+        frozen_info = info or frozen_info
+        return dict(params=params0, opt=opt_state, warm=dict(H=no_vecs, S=no_vecs),
                     timers=jnp.zeros(2, jnp.float64), step=jnp.array(0, jnp.int64))
 
     if load_path is None:
@@ -202,7 +218,8 @@ def main(cfg: TrainConfig):
         for p in (run_dir / "metrics.jsonl", run_dir / "curvature.jsonl"):
             p.unlink(missing_ok=True)
     else:
-        state = load_checkpoint(load_path, jax.eval_shape(fresh_state))
+        holder = frozen_placeholder(params0) if is_frozen(opt) else None
+        state = load_checkpoint(load_path, jax.eval_shape(lambda: fresh_state(holder)))
         print(f"Loaded checkpoint {load_path} (step {int(state['step'])})", flush=True)
     start = int(state["step"])
     truncate_jsonl(run_dir / "metrics.jsonl", start)
@@ -220,6 +237,8 @@ def main(cfg: TrainConfig):
                          ridge_rel=opt.ridge_rel, ridge_L=to_host(opt_state.ridge_L),
                          ridge_R=to_host(opt_state.ridge_R), ridge_fallback=to_host(opt_state.ridge_fallback),
                          ridge_floor=opt.ridge_floor, eig_clamp="negative factor eigenvalues clamped to 0")
+        if is_frozen(opt):
+            numerics |= dict(ridge_rel=None, ridge_source="frozen source run", frozen=frozen_info)
     else:
         numerics |= dict(lr_multipliers=opt.multipliers(params0))
     info = dict(run_id=run_id, config=cfg_dict, numerics=numerics, data=data_info, n_params=model.n_params,

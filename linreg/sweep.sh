@@ -11,8 +11,8 @@
 # mean/sampling trace ratio is ~B/N^2: the three start sampling-, balanced- and mean-dominated for any N.
 # BATCHES (absolute B) overrides BATCH_RATIOS.
 # Submit from the repository root: sbatch linreg/sweep.sh      Dry run: DRY_RUN=1 bash linreg/sweep.sh
-# Overrides: RUN_CHECK=1, SWEEP (output/figure name), BATCH_RATIOS, BATCHES, LR_RATIOS, STEPS, BETA, N, COND0, COND1, SIGMA2, INIT_LOSS, SEED,
-#   OUTPUT_ROOT, PYTHON_BIN. Rerunning overwrites the sweep's cells.
+# Settings: the block at the top of the script body; any of them can be overridden from the environment, as can
+#   OUTPUT_ROOT and PYTHON_BIN. Rerunning the same SWEEP overwrites its cells.
 #SBATCH --job-name=shampoo-linreg-ablation
 #SBATCH --output=logs/%j.log
 #SBATCH --error=logs/%j.log
@@ -26,10 +26,22 @@
 #SBATCH --no-requeue
 
 set -euo pipefail
-SWEEP="${SWEEP:-base}"
-BATCH_ARGS=(--batch-ratios ${BATCH_RATIOS:-0.0625 0.5 4})
-[[ -n "${BATCHES:-}" ]] && BATCH_ARGS=(--batches $BATCHES)
-LR_RATIOS=(${LR_RATIOS:-0.25 0.5 0.9 1.1 2 4})
+# ---- experiment settings (each can be overridden from the environment, e.g. STEPS=200 sbatch ...) ----
+SWEEP="${SWEEP:-base}"                 # name of this launch: outputs in <OUTPUT_ROOT>/<SWEEP>/, figures in figures/linreg_<SWEEP>/
+STEPS="${STEPS:-3000}"                 # optimizer updates per run
+BETA="${BETA:-0.99}"                   # EMA parameter of the statistics
+N="${N:-64}"                           # W is N x N
+BATCH_RATIOS="${BATCH_RATIOS:-0.0625 0.5 4}"  # B / N^2 (-> B = 256 2048 16384 at N = 64)
+BATCHES="${BATCHES:-}"                 # absolute batch sizes; overrides BATCH_RATIOS when set
+LR_RATIOS="${LR_RATIOS:-0.25 0.5 0.9 1.1 2 4}"  # lr / eta_crit(B)
+COND0="${COND0:-10}"; COND1="${COND1:-10}"     # condition numbers of S0, S1
+SIGMA2="${SIGMA2:-1}"                  # label-noise variance
+INIT_LOSS="${INIT_LOSS:-10}"           # excess loss R(W_0)
+SEED="${SEED:-0}"                      # covariances and W_0
+RUN_CHECK="${RUN_CHECK:-0}"            # 1: run linreg/check.py first
+# -------------------------------------------------------------------------------------------------------
+BATCH_ARGS=(--batch-ratios $BATCH_RATIOS)
+[[ -n "$BATCHES" ]] && BATCH_ARGS=(--batches $BATCHES)
 
 # Under sbatch, BASH_SOURCE is Slurm's spool copy, so take the repo from the submit dir.
 REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}}"
@@ -48,13 +60,13 @@ fi
 
 CHECK=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/check.py")
 RUN=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/run.py" --output-root "$OUTPUT_ROOT"
-     "${BATCH_ARGS[@]}" --lr-ratios "${LR_RATIOS[@]}" --steps "${STEPS:-3000}" --beta "${BETA:-0.99}"
-     --problem.n "${N:-64}" --problem.cond0 "${COND0:-10}" --problem.cond1 "${COND1:-10}" --problem.sigma2 "${SIGMA2:-1}"
-     --problem.init-loss "${INIT_LOSS:-10}" --problem.seed "${SEED:-0}")
+     "${BATCH_ARGS[@]}" --lr-ratios $LR_RATIOS --steps "$STEPS" --beta "$BETA"
+     --problem.n "$N" --problem.cond0 "$COND0" --problem.cond1 "$COND1" --problem.sigma2 "$SIGMA2"
+     --problem.init-loss "$INIT_LOSS" --problem.seed "$SEED")
 PLOT=("$PYTHON_BIN" "$REPO_ROOT/linreg/plot_ablation.py" --root "$OUTPUT_ROOT" --name "linreg_$SWEEP")
-echo "sweep=$SWEEP N=${N:-64} ${BATCH_ARGS[*]} lr_ratios=${LR_RATIOS[*]} output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "sweep=$SWEEP steps=$STEPS N=$N ${BATCH_ARGS[*]} lr_ratios=$LR_RATIOS output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
-  CMDS=(RUN PLOT); [[ "${RUN_CHECK:-0}" == 1 ]] && CMDS=(CHECK RUN PLOT)
+  CMDS=(RUN PLOT); [[ "$RUN_CHECK" == 1 ]] && CMDS=(CHECK RUN PLOT)
   for c in "${CMDS[@]}"; do declare -n a="$c"; printf '%s=' "${c,,}"; printf '%q ' "${a[@]}"; printf '\n'; done
   exit 0
 fi
@@ -63,6 +75,6 @@ cd "$REPO_ROOT"
 export JAX_PLATFORMS=cuda OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 mkdir -p "$OUTPUT_ROOT"
-if [[ "${RUN_CHECK:-0}" == 1 ]]; then "${CHECK[@]}"; fi
+if [[ "$RUN_CHECK" == 1 ]]; then "${CHECK[@]}"; fi
 "${RUN[@]}"
 "${PLOT[@]}"

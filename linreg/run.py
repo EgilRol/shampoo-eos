@@ -33,8 +33,8 @@ Outputs in <output_root>/<run_id>/ (default run id B<B>-r<lr_ratio>-seed<seed>):
 (problem numerics, eta_crit, kappa_*, lr, provenance), problem.npz (S0, S1, W_0), metrics_<variant>.jsonl,
 status.json (per-variant completed / diverged / numerical_failure with step and reason, and the checks).
 A variant diverges when R(W_t) is non-finite or exceeds max_loss_ratio * R(W_0); it stops as converged when
-R(W_t) < converged_loss_ratio * R(W_0) (below that the iterate only decays geometrically toward float underflow,
-where W = 0 would make the noise-free statistics singular); it fails numerically when a statistic it inverts
+R(W_t) < converged_loss_ratio * R(W_0) (default 1e-250: an underflow guard just above the point where W
+becomes exactly 0 in float64 and the noise-free statistics singular; not a convergence criterion); it fails numerically when a statistic it inverts
 is not positive definite. Rerunning a cell overwrites it.
 """
 import sys
@@ -68,7 +68,9 @@ class AblationConfig:
     steps: int = 2000
     problem: Problem = Problem()
     max_loss_ratio: float = 1e6  # divergence: R(W_t) > max_loss_ratio * R(W_0)
-    converged_loss_ratio: float = 1e-24  # stop as converged: R(W_t) < converged_loss_ratio * R(W_0) (before float underflow)
+    # Underflow guard, stop as converged: R(W_t) < converged_loss_ratio * R(W_0). Keep it tiny: above-threshold runs
+    # pass through R ~ 1e-34 R(W_0) before the unstable mode regrows into the edge-of-stability oscillation.
+    converged_loss_ratio: float = 1e-250
     output_root: str = "/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/linreg_ablation/grid"
     run_id: str | None = None
 

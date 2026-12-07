@@ -8,7 +8,7 @@ shares_B<B>.png        EMA component shares tr(C_t) / tr(sum of the three) for e
 hypothetical_B<B>.png  online comparison during the full run: ||D_a|| / ||D||, angle(D_a, D), and the one-step
                        loss ratio R(W_t + D) / R(W_t) for every ablation a and for the full D (< 1: loss decreases)
 summary_<window>.png   medians over a window of each run's own length (early = first 10% of its updates, late =
-                       last 20%; runs that converged stop early) against lr / eta_crit, one column per batch size
+                       last 20%; runs stop early only at the underflow guard) against lr / eta_crit, one column per batch size
 summary.csv            the window medians per cell, variant and window; checks.csv the per-cell checks
 """
 import argparse
@@ -35,7 +35,7 @@ VCOLOR = {"full": TEXT, "no-noise": SERIES[0], "no-sampling": SERIES[1], "no-mea
 ACOLOR = {"noise": SERIES[0], "sampling": SERIES[1], "mean": SERIES[2]}  # ablation a = variant no-<a>
 SHARE_COLOR = {"noise": "#9cc3ef", "sampling": "#f7b48f", "mean": "#7fdcc9"}
 WINDOWS = {"early": (0.0, 0.1), "late": (0.8, 1.0)}
-LOSS_FLOOR = 1e-26
+LOSS_FLOOR = 1e-30  # axis floor only
 
 
 def load_cell(d):
@@ -95,12 +95,12 @@ def trajectories(cells, B, out):
         axes[0, j].set_ylim(bottom=LOSS_FLOOR / 3)
         ref_line(axes[1, j], 2.0, "2")
         axes[1, j].set_xlabel("update t")
-    axes[0, 0].set_ylabel("excess loss")
+    axes[0, 0].set_ylabel(f"excess loss (axis floored at {LOSS_FLOOR:g})")
     axes[1, 0].set_ylabel(r"$\eta\,\lambda_{\max}(P_tH)$")
     title_cols(axes, rs, cells)
     variant_legend(fig, VARIANTS, VCOLOR)
     fig.suptitle(f"B = {B}: complete training trajectories of the four variants (same $W_0$; "
-                 r"dot = converged, $R<10^{-24}R(W_0)$; x = failed)", color=TEXT)
+                 r"dot = stopped at the underflow guard $R<10^{-250}R(W_0)$; x = failed)", color=TEXT)
     fig.savefig(out, dpi=140); plt.close(fig)
 
 
@@ -228,8 +228,8 @@ def summary(S, window, out):
     for i in (0, 2, 5):
         axes[i, -1].legend(fontsize=7.5, loc="best")
     lo, hi = WINDOWS[window]
-    fig.suptitle(f"Medians over the {window} window ({lo:.0%}-{hi:.0%} of each run's updates; converged runs stop at "
-                 r"$R<10^{-24}R(W_0)$); dotted: $\eta_{crit}$", color=TEXT)
+    fig.suptitle(f"Medians over the {window} window ({lo:.0%}-{hi:.0%} of each run's updates; runs stop at the underflow "
+                 r"guard $R<10^{-250}R(W_0)$); dotted: $\eta_{crit}$", color=TEXT)
     fig.savefig(out, dpi=140); plt.close(fig)
 
 

@@ -17,9 +17,13 @@ lr = lr_ratio * eta_crit(B), eta_crit = 2 / kappa_* from the tex (noise-only equ
 Execution: one jitted program, lax.scan over the steps and vmap over runs (cell x variant), float64 on one GPU
 (the launcher sets JAX_PLATFORMS=cuda and deterministic XLA GPU ops). A variant's statistic is the masked sum
 (k_noise C_noise + k_sampling C_sampling) + k_mean C_mean with k in {0, 1}, which equals the plain sum of the
-kept components exactly. Two calls: the full variant of every cell with online diagnostics, and the 3
-ablations of every cell. A run that stops keeps its state
-frozen; its later steps compute on W_0 as a placeholder and are discarded.
+kept components exactly. Two passes: the full variant of every cell with online diagnostics, and the 3
+ablations of every cell. A run that stops keeps its state frozen; its later steps compute on W_0 as a
+placeholder and are discarded.
+Progress/ETA: each pass runs as consecutive chunks of the same compiled scan (chunk length = the largest divisor
+of steps <= steps / progress_lines, the step offset passed as data, so nothing recompiles). Chunk k+1 is queued
+on the GPU before the host waits for chunk k, so the device never idles while the log prints
+"step s/steps, elapsed, ETA" (the ETA uses the rate after the first chunk, which includes compilation).
 
 Per update t (row `step` = t, all at the iterate W_t with the statistics that produce update t), in
 metrics_<variant>.jsonl: excess loss R(W_t); the update's one-step change R(W_{t+1}) - R(W_t); exact
@@ -92,6 +96,7 @@ class SweepConfig:
     # Underflow guard, stop as converged: R(W_t) < converged_loss_ratio * R(W_0). Keep it tiny: above-threshold runs
     # pass through R ~ 1e-34 R(W_0) before the unstable mode regrows into the edge-of-stability oscillation.
     converged_loss_ratio: float = 1e-250
+    progress_lines: int = 10  # progress/ETA lines per pass (chunks of the scan)
     output_root: str = "/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/linreg_ablation/base"
 
 
@@ -125,9 +130,9 @@ def write_json(path, data):
     tmp.replace(path)
 
 
-def make_simulate(model, cfg, diagnostics):
-    """jit(vmap(run)) with run(lr, B, keep) -> (final carry, per-step outputs). keep: (3,) 0/1 weights of the
-    components in COMPONENTS order."""
+def make_simulate(model, cfg, diagnostics, chunk):
+    """(init carry of one run, jit(vmap(run_chunk))) with run_chunk(carry, t0, lr, B, keep) -> (carry, per-step
+    outputs of steps t0 .. t0 + chunk - 1). keep: (3,) 0/1 weights of the components in COMPONENTS order."""
     beta, W0 = cfg.beta, model.W0
     loss0 = model.excess(W0)
     ones = jnp.ones(3)
@@ -144,7 +149,7 @@ def make_simulate(model, cfg, diagnostics):
     def rel_err(a, b):
         return jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(b), 1e-300)
 
-    def run(lr, B, keep):
+    def run_chunk(carry, t0, lr, B, keep):
         def step(carry, t):
             W, eL, eR, bLe, bRe, prev, alive, code, stop, upd0, hyp0 = carry
             Wc = jnp.where(alive, W, W0)  # placeholder after a stop; those steps are discarded
@@ -200,21 +205,50 @@ def make_simulate(model, cfg, diagnostics):
                      sel(update, prev), ok, new_code, new_stop, upd0_n, hyp0_n)
             return carry, dict(m=m)
 
-        n = W0.shape[0]
-        z3, z = jnp.zeros((3, n, n)), jnp.zeros((n, n))
-        init = (W0, z3, z3, z, z, z, jnp.array(True), jnp.array(0, jnp.int32), jnp.array(cfg.steps, jnp.int64),
-                z, jnp.full((3, n, n), jnp.nan))
-        final, outs = jax.lax.scan(step, init, jnp.arange(cfg.steps, dtype=jnp.int64))
-        # Only scalars per step; matrices only at the end (W) and at t = 0 (the update and the hypothetical D_a).
-        return dict(code=final[7], stop=final[8], upd0=final[9], hyp0=final[10]), outs
+        # Only scalars per step; matrices only at t = 0 (the update and the hypothetical D_a), kept in the carry.
+        return jax.lax.scan(step, carry, t0 + jnp.arange(chunk, dtype=jnp.int64))
 
-    return jax.jit(jax.vmap(run))
+    n = W0.shape[0]
+    z3, z = jnp.zeros((3, n, n)), jnp.zeros((n, n))
+    init = (W0, z3, z3, z, z, z, jnp.array(True), jnp.array(0, jnp.int32), jnp.array(cfg.steps, jnp.int64),
+            z, jnp.full((3, n, n), jnp.nan))
+    return init, jax.jit(jax.vmap(run_chunk, in_axes=(0, None, 0, 0, 0)))
 
 
-def timed(fn, *args):
-    started = time.perf_counter()
-    out = jax.block_until_ready(fn(*args))
-    return jax.device_get(out), time.perf_counter() - started
+def fmt_s(sec):
+    sec = int(round(sec))
+    return f"{sec // 3600}h{sec % 3600 // 60:02d}m{sec % 60:02d}s" if sec >= 3600 else f"{sec // 60}m{sec % 60:02d}s"
+
+
+def run_pass(sim, label, steps, chunk, lr, B, keep):
+    """Run one pass in chunks with a progress/ETA line per chunk; returns (final, outs) on the host and seconds.
+    Chunk k+1 is dispatched before waiting on chunk k (JAX async dispatch), so the GPU always has queued work."""
+    init, chunk_fn = sim
+    R = lr.shape[0]
+    carry = jax.tree.map(lambda x: jnp.broadcast_to(x, (R,) + x.shape), init)
+    n_chunks, started, t_first = steps // chunk, time.perf_counter(), None
+    pending, host = [], []
+
+    def collect(k):
+        nonlocal t_first
+        host.append(jax.device_get(pending[k]))  # waits for chunk k only
+        pending[k] = None
+        now, done = time.perf_counter() - started, (k + 1) * chunk
+        if k == 0:
+            t_first, eta = now, " (incl. compile)"
+        else:
+            eta = f", ETA {fmt_s((now - t_first) / (done - chunk) * (steps - done))}"
+        print(f"  {label}: step {done}/{steps}, {fmt_s(now)} elapsed{eta}", flush=True)
+
+    for k in range(n_chunks):
+        carry, outs = chunk_fn(carry, jnp.asarray(k * chunk, jnp.int64), lr, B, keep)
+        pending.append(outs)
+        if k:
+            collect(k - 1)
+    collect(n_chunks - 1)
+    final = jax.device_get(dict(code=carry[7], stop=carry[8], upd0=carry[9], hyp0=carry[10]))
+    outs = jax.tree.map(lambda *xs: np.concatenate(xs, axis=1), *host)
+    return final, outs, time.perf_counter() - started
 
 
 def rel_err_np(a, b):
@@ -256,14 +290,21 @@ def main(cfg: SweepConfig):
     print(f"N={n} batches={batches} (B/N^2 = {[round(B / n / n, 4) for B in batches]}) lr_ratios={cfg.lr_ratios} "
           f"cells={C} steps={cfg.steps} beta={cfg.beta} devices={jax.devices()}", flush=True)
 
-    sim_diag, sim_plain = make_simulate(model, cfg, True), make_simulate(model, cfg, False)
-    keep_full = jnp.tile(jnp.array(KEEP["full"]), (C, 1))
-    (fin_d, out_d), sec_d = timed(sim_diag, jnp.asarray(lrs), jnp.asarray(Bs), keep_full)
-    print(f"full + diagnostics: {sec_d:.1f}s (incl. compile)", flush=True)
+    target = max(1, cfg.steps // max(1, cfg.progress_lines))
+    chunk = max(d for d in range(1, target + 1) if cfg.steps % d == 0)
+    if chunk < target / 4:  # steps has no divisor near the target (e.g. prime): one chunk, progress only at the end
+        chunk = cfg.steps
     abl = [f"no-{a}" for a in COMPONENTS]
+    keep_full = jnp.tile(jnp.array(KEEP["full"]), (C, 1))
     keep_abl = jnp.array([KEEP[v] for _ in cells for v in abl])
-    (fin_a, out_a), sec_a = timed(sim_plain, jnp.asarray(np.repeat(lrs, 3)), jnp.asarray(np.repeat(Bs, 3)), keep_abl)
-    print(f"ablations ({3 * C} runs): {sec_a:.1f}s (incl. compile)", flush=True)
+    print(f"pass 1/2: full variant + online diagnostics, {C} runs; pass 2/2: ablations, {3 * C} runs; "
+          f"chunks of {chunk} steps", flush=True)
+    fin_d, out_d, sec_d = run_pass(make_simulate(model, cfg, True, chunk), "pass 1/2", cfg.steps, chunk,
+                                   jnp.asarray(lrs), jnp.asarray(Bs), keep_full)
+    print(f"pass 1/2 done in {fmt_s(sec_d)}", flush=True)
+    fin_a, out_a, sec_a = run_pass(make_simulate(model, cfg, False, chunk), "pass 2/2", cfg.steps, chunk,
+                                   jnp.asarray(np.repeat(lrs, 3)), jnp.asarray(np.repeat(Bs, 3)), keep_abl)
+    print(f"pass 2/2 done in {fmt_s(sec_a)}; writing outputs", flush=True)
 
     prov = provenance()
     root = Path(cfg.output_root)

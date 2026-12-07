@@ -158,7 +158,8 @@ and raw sharpness falls at the preconditioned plateau. `sweep_5k.sh` changes the
 classes, 500 per class, 10 outputs; smaller learning rates relative to the step-0 sharpness, so progressive
 sharpening brings the runs to the edge of stability; 3000 updates; $\beta \in \{0.9, 0.95, 0.99\}$;
 curvature every 10 updates. Step-0 values from `calibrate.py` (CPU): $\lambda_{\max}(H_0) = 28.84$,
-$\lambda_{\max}(S_0) = 9886$. GD $\eta \in \{0.017, 0.035, 0.052, 0.066\}$, EMA $\eta \in \{1,2,4,8\} \times 10^{-5}$.
+$\lambda_{\max}(S_0) = 9886$. GD $\eta \in \{0.08, 0.1, 0.12, 0.15\}$ (a first grid, 0.017–0.066, never reached $2/\eta$ in 3000 updates;
+those runs are kept in `runs_cifar10_5k/superseded_gd_grid/`), EMA $\eta \in \{1,2,4,8\} \times 10^{-5}$.
 Submit with `sbatch sweep_5k.sh` (16 tasks).
 
 ## Reproducing

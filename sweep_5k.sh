@@ -3,14 +3,17 @@
 # squared error. Exponent-1/2 Shampoo vs GD. 3000 updates, curvature every 10 updates. One H100 per task,
 # float64, deterministic XLA GPU ops. Submit from the repository root: sbatch sweep_5k.sh
 # 16 array tasks:
-#   0-3    GD          lr * lambda_max(H_0) = 0.49 1.01 1.50 1.90       (lambda_max(H_0) = 28.84)
+#   0-3    GD          lr * lambda_max(H_0) = 2.31 2.88 3.46 4.33       (lambda_max(H_0) = 28.84)
+#          GD's sharpness falls to ~13 in the first few hundred updates and then sharpens slowly, so the
+#          first grid (0.017 0.035 0.052 0.066, runs kept) never reached 2/lr in 3000 updates; this grid
+#          puts 2/lr at 25, 20, 17, 13. Rerun GD alone: STEPS=5000 sbatch --array=0-3 sweep_5k.sh
 #   4-15   EMA Shampoo beta in BETAS (outer) x EMA_LRS (inner); lr * lambda_max(S_0) = 0.099 0.198 0.395 0.791
 #          (lambda_max(S_0) = 9886, the same for every beta since L_0 = A_0)
 # The step-0 values come from calibrate.py on CPU (2026-12-07, seed 0):
 #   calibrate.py --data.classes 0 1 2 3 4 5 6 7 8 9 --data.n-per-class 500 --model.d-out 10 opt:shampoo --opt.lr 1
 # Each task resumes from its latest checkpoint and exits if complete; extend with STEPS=6000 sbatch sweep_5k.sh.
 # Dry run: DRY_RUN=1 TASK_ID=15 bash sweep_5k.sh
-# Overrides: STEPS, EIG_EVERY, CKPT_EVERY, SEED, OUTPUT_ROOT, PYTHON_BIN, WANDB_PROJECT.
+# Overrides: STEPS, GD_LRS, EIG_EVERY, CKPT_EVERY, SEED, OUTPUT_ROOT, PYTHON_BIN, WANDB_PROJECT.
 #SBATCH --job-name=shampoo-eos-5k
 #SBATCH --output=logs/%A_%a.log
 #SBATCH --error=logs/%A_%a.log
@@ -25,7 +28,7 @@
 #SBATCH --no-requeue
 
 set -euo pipefail
-GD_LRS=(0.017 0.035 0.052 0.066)
+read -r -a GD_LRS <<< "${GD_LRS:-0.08 0.1 0.12 0.15}"  # override, e.g. GD_LRS="0.017 0.035 0.052 0.066"
 BETAS=(0.9 0.95 0.99)
 EMA_LRS=(1e-5 2e-5 4e-5 8e-5)
 DATA_ARGS=(--data.classes 0 1 2 3 4 5 6 7 8 9 --data.n-per-class 500 --model.d-out 10)

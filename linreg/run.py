@@ -1,6 +1,6 @@
-"""Statistic-component ablation of population-gradient Shampoo on the linear-regression model (one grid cell).
+"""Statistic-component ablation of population-gradient Shampoo on the linear-regression model, whole grid on GPU.
 
-One cell = one (batch size B, learning rate). It runs four optimizer variants from the same W_0:
+The grid is batches x lr_ratios (cells). In every cell four optimizer variants run from the same W_0:
   full          L_t = EMA(noise) + EMA(sampling) + EMA(mean), R_t likewise
   no-noise      the label-noise component removed from both L_t and R_t
   no-sampling   the finite-batch sampling component removed from both sides
@@ -9,7 +9,14 @@ Every variant uses the population gradient Gbar = S1 W S0 and the update
   W_{t+1} = W_t - lr L_t^{-1/2} Gbar(W_t) R_t^{-1/2}   (exponent 1/2 on both sides, no ridge),
 with each component C in {noise, sampling, mean} accumulated separately as
   C^L_0 = C^L(W_0),  C^L_t = beta C^L_{t-1} + (1 - beta) C^L(W_t)   (statistics initialized from W_0).
-The learning rate is lr_ratio * eta_crit(B), eta_crit from the tex (noise-only equilibrium threshold).
+lr = lr_ratio * eta_crit(B), eta_crit = 2 / kappa_* from the tex (noise-only equilibrium threshold, problem.py).
+
+Execution: one jitted program, lax.scan over the steps and vmap over runs (cell x variant), float64 on one GPU
+(the launcher sets JAX_PLATFORMS=cuda and deterministic XLA GPU ops). A variant's statistic is the masked sum
+(k_noise C_noise + k_sampling C_sampling) + k_mean C_mean with k in {0, 1}, which equals the plain sum of the
+kept components exactly. Three calls: the full variant of every cell with online diagnostics, the full variant
+again without them (invariance check), and the 3 ablations of every cell. A run that stops keeps its state
+frozen; its later steps compute on W_0 as a placeholder and are discarded.
 
 Per update t (row `step` = t, all at the iterate W_t with the statistics that produce update t), in
 metrics_<variant>.jsonl: excess loss R(W_t); the update's one-step change R(W_{t+1}) - R(W_t); exact
@@ -24,24 +31,29 @@ Online hypothetical updates (full variant only, hyp_<component>_*): at each t, t
 removing <component> would take from the same W_t with the full run's component EMAs,
   D_a = -lr (L_t - C^L_{a,t})^{-1/2} Gbar(W_t) (R_t - C^R_{a,t})^{-1/2},
 compared with the full update D: ||D_a||, ||D_a|| / ||D||, cosine and angle (degrees) between D_a and D,
-and the actual one-step change R(W_t + D_a) - R(W_t). The full trajectory always advances with D; the
-diagnostics only read the state. Checked every cell: the full variant is run a second time without
-diagnostics and must agree bit for bit; at t = 0 each D_a must equal the corresponding ablated run's first
-update (same W_0 and history).
+and the actual one-step change R(W_t + D_a) - R(W_t). The full trajectory always advances with D: the scan
+carry never depends on the diagnostics. Checked per cell (status.json "checks"): the full run with and without
+diagnostics agrees bit for bit (trajectory, metrics, status; a failure would mean XLA compiled the shared ops
+differently); at t = 0 each D_a equals the corresponding ablated run's first update to 1e-12 relative (they
+come from different compiled programs, so bitwise equality is not required); component sums match the boxed
+statistics to 1e-10 relative.
 
-Outputs in <output_root>/<run_id>/ (default run id B<B>-r<lr_ratio>-seed<seed>): config.yaml, run_info.json
-(problem numerics, eta_crit, kappa_*, lr, provenance), problem.npz (S0, S1, W_0), metrics_<variant>.jsonl,
-status.json (per-variant completed / diverged / numerical_failure with step and reason, and the checks).
+Outputs in <output_root>/B<B>-r<lr_ratio>-seed<seed>/ per cell: config.yaml, run_info.json (problem numerics,
+eta_crit, kappa_*, lr, provenance), problem.npz (S0, S1, W_0), metrics_<variant>.jsonl, status.json
+(per-variant completed / diverged / converged / numerical_failure with step and reason, and the checks).
 A variant diverges when R(W_t) is non-finite or exceeds max_loss_ratio * R(W_0); it stops as converged when
 R(W_t) < converged_loss_ratio * R(W_0) (default 1e-250: an underflow guard just above the point where W
-becomes exactly 0 in float64 and the noise-free statistics singular; not a convergence criterion); it fails numerically when a statistic it inverts
-is not positive definite. Rerunning a cell overwrites it.
+becomes exactly 0 in float64 and the noise-free statistics singular; not a convergence criterion); it fails
+numerically when a statistic it inverts is not positive definite. Rerunning overwrites the cells.
 """
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import blas_threads  # noqa: F401  (before numpy)
+import blas_threads  # noqa: F401  (before numpy/jax)
+import jax
+
+jax.config.update("jax_enable_x64", True)
 
 import json
 import os
@@ -53,31 +65,37 @@ from dataclasses import dataclass, is_dataclass
 import numpy as np
 import tyro
 import yaml
+from jax import numpy as jnp
 
 from problem import COMPONENTS, Problem, inv_sqrt
 
 REPO = Path(__file__).resolve().parents[1]
 VARIANTS = {"full": None, "no-noise": "noise", "no-sampling": "sampling", "no-mean": "mean"}
+KEEP = {v: tuple(0.0 if c == removed else 1.0 for c in COMPONENTS) for v, removed in VARIANTS.items()}
+STATUS = ("completed", "diverged", "converged", "numerical_failure")
+HYP_TOL = 1e-12
+SUM_TOL = 1e-10
 
 
 @dataclass
-class AblationConfig:
-    batch: int = 32  # B in the expected statistics (the parameter update always uses the population gradient)
-    lr_ratio: float = 0.5  # lr / eta_crit(B)
+class SweepConfig:
+    batches: tuple[int, ...] = (4, 32, 256)  # B in the expected statistics (the update always uses the population gradient)
+    lr_ratios: tuple[float, ...] = (0.25, 0.5, 0.9, 1.1, 2.0, 4.0)  # lr / eta_crit(B)
     beta: float = 0.99  # EMA parameter
-    steps: int = 2000
+    steps: int = 3000
     problem: Problem = Problem()
     max_loss_ratio: float = 1e6  # divergence: R(W_t) > max_loss_ratio * R(W_0)
     # Underflow guard, stop as converged: R(W_t) < converged_loss_ratio * R(W_0). Keep it tiny: above-threshold runs
     # pass through R ~ 1e-34 R(W_0) before the unstable mode regrows into the edge-of-stability oscillation.
     converged_loss_ratio: float = 1e-250
-    output_root: str = "/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/linreg_ablation/grid"
-    run_id: str | None = None
+    output_root: str = "/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/linreg_ablation/base"
 
 
 def config_to_dict(obj):
     if is_dataclass(obj):
         return {"class": type(obj).__name__, **{f: config_to_dict(getattr(obj, f)) for f in obj.__dataclass_fields__}}
+    if isinstance(obj, (list, tuple)):
+        return [config_to_dict(v) for v in obj]
     return obj
 
 
@@ -88,11 +106,12 @@ def provenance():
             return r.stdout.strip() if r.returncode == 0 else None
         except Exception:
             return None
-    env = {k: os.environ.get(v) for k, v in dict(slurm_job_id="SLURM_JOB_ID", slurm_array_job_id="SLURM_ARRAY_JOB_ID",
-                                                 slurm_array_task_id="SLURM_ARRAY_TASK_ID",
-                                                 slurm_submit_dir="SLURM_SUBMIT_DIR").items()}
+    env = {k: os.environ.get(v) for k, v in dict(slurm_job_id="SLURM_JOB_ID", slurm_submit_dir="SLURM_SUBMIT_DIR",
+                                                 slurm_partition="SLURM_JOB_PARTITION").items()}
     return dict(git_commit=git("rev-parse", "HEAD"), git_dirty=bool(git("status", "--porcelain")),
-                hostname=platform.node(), python=sys.version.split()[0], numpy=np.__version__, argv=sys.argv,
+                hostname=platform.node(), python=sys.version.split()[0], numpy=np.__version__, jax=jax.__version__,
+                devices=[str(d) for d in jax.devices()], x64=jax.config.jax_enable_x64,
+                xla_flags=os.environ.get("XLA_FLAGS"), argv=sys.argv,
                 utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **env)
 
 
@@ -102,168 +121,202 @@ def write_json(path, data):
     tmp.replace(path)
 
 
-def rel_err(a, b):
+def make_simulate(model, cfg, diagnostics):
+    """jit(vmap(run)) with run(lr, B, keep) -> (final carry, per-step outputs). keep: (3,) 0/1 weights of the
+    components in COMPONENTS order."""
+    beta, W0 = cfg.beta, model.W0
+    loss0 = model.excess(W0)
+    ones = jnp.ones(3)
+    abl_keep = [jnp.array(KEEP[f"no-{a}"]) for a in COMPONENTS]
+
+    def masked_sum(stack, keep):
+        return (keep[0] * stack[0] + keep[1] * stack[1]) + keep[2] * stack[2]
+
+    def cos(a, b):
+        na, nb = jnp.linalg.norm(a), jnp.linalg.norm(b)
+        good = (na > 0) & (nb > 0)
+        return jnp.where(good, jnp.sum(a * b) / jnp.where(good, na * nb, 1.0), jnp.nan)
+
+    def rel_err(a, b):
+        return jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(b), 1e-300)
+
+    def run(lr, B, keep):
+        def step(carry, t):
+            W, eL, eR, bLe, bRe, prev, alive, code, stop = carry
+            Wc = jnp.where(alive, W, W0)  # placeholder after a stop; those steps are discarded
+            loss = model.excess(Wc)
+            div = ~jnp.isfinite(loss) | (loss > cfg.max_loss_ratio * loss0)
+            conv = loss < cfg.converged_loss_ratio * loss0
+            G, Lc, Rc = model.components(Wc, B)
+            bL, bR = model.batch_stats(Wc, B)
+            first = t == 0
+            eL_n = jnp.where(first, Lc, beta * eL + (1 - beta) * Lc)
+            eR_n = jnp.where(first, Rc, beta * eR + (1 - beta) * Rc)
+            bLe_n = jnp.where(first, bL, beta * bLe + (1 - beta) * bL)
+            bRe_n = jnp.where(first, bR, beta * bRe + (1 - beta) * bR)
+            Li, wL, okL = inv_sqrt(masked_sum(eL_n, keep))
+            Ri, wR, okR = inv_sqrt(masked_sum(eR_n, keep))
+            update = -lr * (Li @ G @ Ri)
+            pd = okL & okR
+            ok = alive & ~div & ~conv & pd
+            new_code = jnp.where(~alive, code, jnp.where(div, 1, jnp.where(conv, 2, jnp.where(pd, 0, 3)))).astype(code.dtype)
+            new_stop = jnp.where(alive & ~ok, t, stop).astype(stop.dtype)
+
+            sL, sR = model.side_sharpness(Li, "L"), model.side_sharpness(Ri, "R")
+            m = dict(loss=loss, dloss=model.excess(Wc + update) - loss, sharp=sL * sR, lr_sharp=lr * sL * sR,
+                     sharp_L=sL, sharp_R=sR, grad_norm=jnp.linalg.norm(G), update_norm=jnp.linalg.norm(update),
+                     W_norm=jnp.linalg.norm(Wc), update_cos=jnp.where(first, jnp.nan, cos(update, prev)),
+                     L_eig_min=wL[0], L_eig_max=wL[-1], R_eig_min=wR[0], R_eig_max=wR[-1])
+            for side, e in (("L", eL_n), ("R", eR_n)):
+                tr = jnp.trace(e, axis1=1, axis2=2)
+                for i, c in enumerate(COMPONENTS):
+                    m[f"tr_{side}_{c}"] = tr[i]
+                for i, c in enumerate(COMPONENTS):
+                    m[f"frac_{side}_{c}"] = tr[i] / tr.sum()
+            m |= dict(sum_err_L=rel_err(masked_sum(eL_n, ones), bLe_n), sum_err_R=rel_err(masked_sum(eR_n, ones), bRe_n),
+                      inst_sum_err_L=rel_err(masked_sum(Lc, ones), bL), inst_sum_err_R=rel_err(masked_sum(Rc, ones), bR))
+            out = dict(m=m, W=Wc, update=update)
+            if diagnostics:  # reads the state only; nothing below enters the carry
+                un, hyp_D = jnp.linalg.norm(update), []
+                for a, ka in zip(COMPONENTS, abl_keep):
+                    La, _, okLa = inv_sqrt(masked_sum(eL_n, ka))
+                    Ra, _, okRa = inv_sqrt(masked_sum(eR_n, ka))
+                    D = -lr * (La @ G @ Ra)
+                    okA = okLa & okRa
+                    nan = lambda x: jnp.where(okA, x, jnp.nan)
+                    n, cs = jnp.linalg.norm(D), cos(D, update)
+                    m |= {f"hyp_{a}_norm": nan(n), f"hyp_{a}_ratio": nan(jnp.where(un > 0, n / jnp.where(un > 0, un, 1.0), jnp.nan)),
+                          f"hyp_{a}_cos": nan(cs), f"hyp_{a}_angle": nan(jnp.degrees(jnp.arccos(jnp.clip(cs, -1, 1)))),
+                          f"hyp_{a}_dloss": nan(model.excess(Wc + D) - loss)}
+                    hyp_D.append(nan(D))
+                out["hyp_D"] = jnp.stack(hyp_D)
+            sel = lambda new, old: jnp.where(ok, new, old)
+            carry = (sel(Wc + update, W), sel(eL_n, eL), sel(eR_n, eR), sel(bLe_n, bLe), sel(bRe_n, bRe),
+                     sel(update, prev), ok, new_code, new_stop)
+            return carry, out
+
+        n = W0.shape[0]
+        z3, z = jnp.zeros((3, n, n)), jnp.zeros((n, n))
+        init = (W0, z3, z3, z, z, z, jnp.array(True), jnp.array(0, jnp.int32), jnp.array(cfg.steps, jnp.int64))
+        final, outs = jax.lax.scan(step, init, jnp.arange(cfg.steps, dtype=jnp.int64))
+        return dict(code=final[7], stop=final[8]), outs
+
+    return jax.jit(jax.vmap(run))
+
+
+def timed(fn, *args):
+    started = time.perf_counter()
+    out = jax.block_until_ready(fn(*args))
+    return jax.device_get(out), time.perf_counter() - started
+
+
+def rel_err_np(a, b):
     return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-300))
 
 
-def cosine(a, b):
-    na, nb = np.linalg.norm(a), np.linalg.norm(b)
-    return float(np.sum(a * b) / (na * nb)) if na > 0 and nb > 0 else float("nan")
+def run_status(final, outs, i):
+    code, stop = int(final["code"][i]), int(final["stop"][i])
+    st = dict(status=STATUS[code], step=stop, reason=None)
+    if code in (1, 2):
+        st["reason"] = f"excess loss {outs['m']['loss'][i, stop]:.6g} at W_{stop}"
+    elif code == 3:
+        st["reason"] = (f"statistic not positive definite at step {stop}: min eig L {outs['m']['L_eig_min'][i, stop]:.3e}, "
+                        f"R {outs['m']['R_eig_min'][i, stop]:.3e}")
+    return st
 
 
-def stat_sum(ema, removed):
-    """Statistic used by a variant: kept components summed in the fixed COMPONENTS order (so the hypothetical
-    update for an ablation and that ablation's own run add identical terms in identical order)."""
-    out = None
-    for c in COMPONENTS:
-        if c != removed:
-            out = ema[c].copy() if out is None else out + ema[c]
-    return out
+def write_metrics(path, outs, i, n_valid):
+    keys = list(outs["m"])
+    cols = [outs["m"][k][i, :n_valid].tolist() for k in keys]
+    with open(path, "w") as f:
+        for t in range(n_valid):
+            f.write(json.dumps(dict(step=t, **{k: col[t] for k, col in zip(keys, cols)}), allow_nan=True) + "\n")
 
 
-def hypothetical(model, W, G, emaL, emaR, lr, full_update):
-    """Updates each ablation would take from W with the given component histories. Reads only."""
-    row, updates = {}, {}
-    full_norm = np.linalg.norm(full_update)
-    loss = model.excess(W)
-    for a in COMPONENTS:
-        Li, _ = inv_sqrt(stat_sum(emaL, a))
-        Ri, _ = inv_sqrt(stat_sum(emaR, a))
-        if Li is None or Ri is None:
-            row |= {f"hyp_{a}_{k}": float("nan") for k in ("norm", "ratio", "cos", "angle", "dloss")}
-            continue
-        D = -lr * (Li @ G @ Ri)
-        n, cs = float(np.linalg.norm(D)), cosine(D, full_update)
-        row |= {f"hyp_{a}_norm": n, f"hyp_{a}_ratio": n / full_norm if full_norm > 0 else float("nan"),
-                f"hyp_{a}_cos": cs, f"hyp_{a}_angle": float(np.degrees(np.arccos(np.clip(cs, -1, 1)))),
-                f"hyp_{a}_dloss": model.excess(W + D) - loss}
-        updates[a] = D
-    return row, updates
-
-
-def run_variant(model, cfg, lr, removed, diagnostics):
-    """Train one variant. Returns (rows, status dict, W trajectory (steps+1, N, N), first: dict with the update
-    at t = 0 and, with diagnostics, the hypothetical updates at t = 0)."""
-    B, beta = cfg.batch, cfg.beta
-    W = model.W0.copy()
-    loss0 = model.excess(W)
-    traj, rows = [W.copy()], []
-    emaL = emaR = dirL = dirR = None
-    prev, first = None, {}
-    status = dict(status="completed", step=cfg.steps, reason=None)
-    for t in range(cfg.steps):
-        loss = model.excess(W)
-        if not np.isfinite(loss) or loss > cfg.max_loss_ratio * loss0:
-            status = dict(status="diverged", step=t, reason=f"excess loss {loss:.6g} at W_{t}")
-            break
-        if loss < cfg.converged_loss_ratio * loss0:
-            status = dict(status="converged", step=t, reason=f"excess loss {loss:.6g} at W_{t}")
-            break
-        G, Lc, Rc = model.components(W, B)
-        dL, dR = model.batch_stats(W, B)
-        if t == 0:
-            emaL, emaR, dirL, dirR = {c: Lc[c].copy() for c in COMPONENTS}, {c: Rc[c].copy() for c in COMPONENTS}, dL, dR
-        else:
-            emaL = {c: beta * emaL[c] + (1 - beta) * Lc[c] for c in COMPONENTS}
-            emaR = {c: beta * emaR[c] + (1 - beta) * Rc[c] for c in COMPONENTS}
-            dirL, dirR = beta * dirL + (1 - beta) * dL, beta * dirR + (1 - beta) * dR
-        Lu, Ru = stat_sum(emaL, removed), stat_sum(emaR, removed)
-        Li, wL = inv_sqrt(Lu)
-        Ri, wR = inv_sqrt(Ru)
-        if Li is None or Ri is None:
-            status = dict(status="numerical_failure", step=t,
-                          reason=f"statistic not positive definite at step {t}: min eig L {wL[0]:.3e}, R {wR[0]:.3e}")
-            break
-        update = -lr * (Li @ G @ Ri)
-        sL, sR = model.side_sharpness(Li, "L"), model.side_sharpness(Ri, "R")
-        unorm = float(np.linalg.norm(update))
-        row = dict(step=t, loss=loss, dloss=model.excess(W + update) - loss, sharp=sL * sR, lr_sharp=lr * sL * sR,
-                   sharp_L=sL, sharp_R=sR, grad_norm=float(np.linalg.norm(G)), update_norm=unorm,
-                   W_norm=float(np.linalg.norm(W)), update_cos=cosine(update, prev) if prev is not None else float("nan"),
-                   L_eig_min=float(wL[0]), L_eig_max=float(wL[-1]), R_eig_min=float(wR[0]), R_eig_max=float(wR[-1]))
-        for side, ema in (("L", emaL), ("R", emaR)):
-            tr = {c: float(np.trace(ema[c])) for c in COMPONENTS}
-            total = sum(tr.values())
-            row |= {f"tr_{side}_{c}": tr[c] for c in COMPONENTS} | {f"frac_{side}_{c}": tr[c] / total for c in COMPONENTS}
-        row |= dict(sum_err_L=rel_err(stat_sum(emaL, None), dirL), sum_err_R=rel_err(stat_sum(emaR, None), dirR),
-                    inst_sum_err_L=rel_err(stat_sum(Lc, None), dL), inst_sum_err_R=rel_err(stat_sum(Rc, None), dR))
-        if diagnostics:
-            hyp, upd = hypothetical(model, W, G, emaL, emaR, lr, update)
-            row |= hyp
-            if t == 0:
-                first["hyp"] = upd
-        rows.append(row)
-        if t == 0:
-            first["update"] = update
-        prev = update
-        W = W + update
-        traj.append(W.copy())
-    return rows, status, np.array(traj), first
-
-
-def main(cfg: AblationConfig):
-    if cfg.batch < 1 or cfg.steps < 1 or not (0 <= cfg.beta < 1) or cfg.lr_ratio <= 0:
+def main(cfg: SweepConfig):
+    if (min(cfg.batches) < 1 or cfg.steps < 1 or not (0 <= cfg.beta < 1) or min(cfg.lr_ratios) <= 0
+            or len(set(cfg.batches)) != len(cfg.batches) or len(set(cfg.lr_ratios)) != len(cfg.lr_ratios)):
         raise ValueError(f"invalid config {cfg}")
     model = cfg.problem.build()
-    eta_crit = model.eta_crit(cfg.batch)
-    lr = cfg.lr_ratio * eta_crit
-    run_id = cfg.run_id or f"B{cfg.batch}-r{cfg.lr_ratio:g}-seed{cfg.problem.seed}"
-    run_dir = Path(cfg.output_root) / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    for p in run_dir.glob("metrics_*.jsonl"):
-        p.unlink()
-    cfg_dict = yaml.safe_load(yaml.safe_dump(config_to_dict(cfg) | {"run_id": run_id}))
-    (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg_dict))
-    np.savez(run_dir / "problem.npz", S0=model.S0, S1=model.S1, W0=model.W0, eig0=model.eig0, eig1=model.eig1)
-    numerics = dict(lr=lr, eta_crit=eta_crit, kappa_star=model.kappa_star(cfg.batch), lr_kappa_star=lr * model.kappa_star(cfg.batch),
-                    loss0=model.excess(model.W0), eig0=model.eig0.tolist(), eig1=model.eig1.tolist(),
-                    tr0=model.tr0, tr1=model.tr1, exponent=0.5, gradient="population", statistics="expected batch",
-                    accumulation="ema", components=list(COMPONENTS), variants=VARIANTS)
-    write_json(run_dir / "run_info.json", dict(run_id=run_id, config=cfg_dict, numerics=numerics, provenance=provenance()))
-    write_json(run_dir / "status.json", dict(status="running"))
-    print(f"run={run_id} B={cfg.batch} lr={lr:.6g} (= {cfg.lr_ratio:g} eta_crit, eta_crit={eta_crit:.6g}) "
-          f"steps={cfg.steps} beta={cfg.beta}", flush=True)
+    cells = [(B, r) for B in cfg.batches for r in cfg.lr_ratios]
+    lrs = np.array([r * model.eta_crit(B) for B, r in cells])
+    Bs = np.array([float(B) for B, _ in cells])
+    C = len(cells)
+    print(f"cells={C} steps={cfg.steps} beta={cfg.beta} devices={jax.devices()}", flush=True)
 
-    statuses, firsts, max_sum_err, trajs = {}, {}, 0.0, {}
-    for name, removed in VARIANTS.items():
-        started = time.perf_counter()
-        rows, status, traj, first = run_variant(model, cfg, lr, removed, diagnostics=(removed is None))
-        with open(run_dir / f"metrics_{name}.jsonl", "w") as f:
-            f.writelines(json.dumps(r, allow_nan=True) + "\n" for r in rows)
-        max_sum_err = max([max_sum_err] + [r[k] for r in rows for k in ("sum_err_L", "sum_err_R", "inst_sum_err_L", "inst_sum_err_R")])
-        statuses[name] = status | dict(seconds=time.perf_counter() - started,
-                                       final_loss=rows[-1]["loss"] if rows else None)
-        trajs[name] = traj
-        if removed is None:
-            firsts["hyp"] = first.get("hyp", {})
-        elif "update" in first:
-            firsts[removed] = first["update"]
-        print(f"  {name:12s} {status['status']} at step {status['step']}  final loss "
-              f"{statuses[name]['final_loss']:.4g}  lr*sharp {rows[-1]['lr_sharp'] if rows else float('nan'):.4g}  "
-              f"({statuses[name]['seconds']:.1f}s)", flush=True)
+    sim_diag, sim_plain = make_simulate(model, cfg, True), make_simulate(model, cfg, False)
+    keep_full = jnp.tile(jnp.array(KEEP["full"]), (C, 1))
+    (fin_d, out_d), sec_d = timed(sim_diag, jnp.asarray(lrs), jnp.asarray(Bs), keep_full)
+    print(f"full + diagnostics: {sec_d:.1f}s (incl. compile)", flush=True)
+    (fin_p, out_p), sec_p = timed(sim_plain, jnp.asarray(lrs), jnp.asarray(Bs), keep_full)
+    print(f"full, no diagnostics: {sec_p:.1f}s (incl. compile)", flush=True)
+    abl = [f"no-{a}" for a in COMPONENTS]
+    keep_abl = jnp.array([KEEP[v] for _ in cells for v in abl])
+    (fin_a, out_a), sec_a = timed(sim_plain, jnp.asarray(np.repeat(lrs, 3)), jnp.asarray(np.repeat(Bs, 3)), keep_abl)
+    print(f"ablations ({3 * C} runs): {sec_a:.1f}s (incl. compile)", flush=True)
 
-    # Checks: the diagnostics leave the full trajectory untouched; D_a at t=0 equals the ablated run's first update.
-    rows_nodiag, status_nodiag, traj_nodiag, _ = run_variant(model, cfg, lr, None, diagnostics=False)
-    rows_diag = [json.loads(l) for l in (run_dir / "metrics_full.jsonl").read_text().splitlines()]
-    strip = lambda r: {k: v for k, v in r.items() if not k.startswith("hyp_")}
-    same_rows = json.dumps([strip(r) for r in rows_diag], allow_nan=True) == json.dumps(rows_nodiag, allow_nan=True)
-    checks = dict(
-        diagnostics_trajectory_bitwise_equal=bool(trajs["full"].shape == traj_nodiag.shape and np.array_equal(trajs["full"], traj_nodiag)),
-        diagnostics_metrics_equal=same_rows,
-        diagnostics_status_equal=status_nodiag == {k: statuses["full"][k] for k in ("status", "step", "reason")},
-        max_component_sum_rel_err=max_sum_err,
-        hyp_step0_vs_ablated_run_rel_err={a: rel_err(firsts["hyp"][a], firsts[a]) if a in firsts and a in firsts["hyp"] else None
-                                          for a in COMPONENTS})
-    checks["passed"] = bool(checks["diagnostics_trajectory_bitwise_equal"] and same_rows and checks["diagnostics_status_equal"]
-                            and max_sum_err < 1e-10
-                            and all(v is not None and v == 0.0 for v in checks["hyp_step0_vs_ablated_run_rel_err"].values()))
-    write_json(run_dir / "status.json", dict(status="completed" if checks["passed"] else "checks_failed",
-                                             variants=statuses, checks=checks,
-                                             utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-    print(f"  checks: {json.dumps(checks)}", flush=True)
-    if not checks["passed"]:
-        sys.exit(f"{run_id}: checks failed")
+    prov = provenance()
+    root = Path(cfg.output_root)
+    n_failed = 0
+    for ci, (B, r) in enumerate(cells):
+        run_id = f"B{B}-r{r:g}-seed{cfg.problem.seed}"
+        run_dir = root / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        for p in run_dir.glob("metrics_*.jsonl"):
+            p.unlink()
+        cfg_dict = yaml.safe_load(yaml.safe_dump(config_to_dict(cfg) | dict(run_id=run_id, batch=B, lr_ratio=r)))
+        (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg_dict))
+        np.savez(run_dir / "problem.npz", **model.host)
+        lr = float(lrs[ci])
+        numerics = dict(lr=lr, eta_crit=model.eta_crit(B), kappa_star=model.kappa_star(B), lr_kappa_star=lr * model.kappa_star(B),
+                        loss0=float(model.excess(model.W0)), eig0=model.eig0.tolist(), eig1=model.eig1.tolist(),
+                        tr0=model.tr0, tr1=model.tr1, exponent=0.5, gradient="population", statistics="expected batch",
+                        accumulation="ema", components=list(COMPONENTS), variants=VARIANTS)
+        write_json(run_dir / "run_info.json", dict(run_id=run_id, config=cfg_dict, numerics=numerics, provenance=prov))
+
+        # (final, outs, index) of each variant in this cell
+        src = {"full": (fin_d, out_d, ci)} | {v: (fin_a, out_a, 3 * ci + k) for k, v in enumerate(abl)}
+        statuses, max_sum_err = {}, 0.0
+        for v, (fin, outs, i) in src.items():
+            st = run_status(fin, outs, i)
+            n_valid = st["step"]
+            write_metrics(run_dir / f"metrics_{v}.jsonl", outs, i, n_valid)
+            if n_valid:
+                max_sum_err = max([max_sum_err] + [float(np.max(outs["m"][k][i, :n_valid]))
+                                                   for k in ("sum_err_L", "sum_err_R", "inst_sum_err_L", "inst_sum_err_R")])
+            statuses[v] = st | dict(final_loss=float(outs["m"]["loss"][i, n_valid - 1]) if n_valid else None,
+                                    final_lr_sharp=float(outs["m"]["lr_sharp"][i, n_valid - 1]) if n_valid else None)
+
+        st_p = run_status(fin_p, out_p, ci)
+        n_valid = statuses["full"]["step"]
+        same_traj = bool(np.array_equal(out_d["W"][ci], out_p["W"][ci]) and np.array_equal(out_d["update"][ci], out_p["update"][ci]))
+        same_metrics = all(np.array_equal(out_d["m"][k][ci], out_p["m"][k][ci], equal_nan=True) for k in out_p["m"])
+        diff = np.abs(out_d["W"][ci, :n_valid] - out_p["W"][ci, :n_valid])
+        hyp0 = {a: (rel_err_np(out_d["hyp_D"][ci, 0, k], out_a["update"][3 * ci + k, 0])
+                    if statuses["full"]["step"] > 0 and statuses[f"no-{a}"]["step"] > 0 else None)
+                for k, a in enumerate(COMPONENTS)}
+        checks = dict(diagnostics_trajectory_bitwise_equal=same_traj, diagnostics_metrics_equal=bool(same_metrics),
+                      diagnostics_status_equal=st_p == {k: statuses["full"][k] for k in ("status", "step", "reason")},
+                      diagnostics_max_abs_W_diff=float(diff.max()) if diff.size else 0.0,
+                      max_component_sum_rel_err=max_sum_err, hyp_step0_vs_ablated_run_rel_err=hyp0,
+                      hyp_step0_tol=HYP_TOL, component_sum_tol=SUM_TOL)
+        checks["passed"] = bool(same_traj and same_metrics and checks["diagnostics_status_equal"] and max_sum_err < SUM_TOL
+                                and all(e is not None and e < HYP_TOL for e in hyp0.values()))
+        n_failed += not checks["passed"]
+        write_json(run_dir / "status.json", dict(status="completed" if checks["passed"] else "checks_failed",
+                                                 variants=statuses, checks=checks,
+                                                 seconds=dict(full_diag=sec_d, full_plain=sec_p, ablations=sec_a),
+                                                 utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        print(f"{run_id}: lr={lr:.4g} ({r:g} eta_crit) checks {'passed' if checks['passed'] else 'FAILED'}", flush=True)
+        for v, st in statuses.items():
+            print(f"  {v:12s} {st['status']} at step {st['step']}  final loss {st['final_loss']}  "
+                  f"lr*sharp {st['final_lr_sharp']}", flush=True)
+        if not checks["passed"]:
+            print(f"  checks: {json.dumps(checks)}", flush=True)
+    print(f"{C - n_failed}/{C} cells passed their checks; outputs in {root}", flush=True)
+    if n_failed:
+        sys.exit(f"{n_failed} cells failed their checks")
 
 
 if __name__ == "__main__":
-    main(tyro.cli(AblationConfig))
+    main(tyro.cli(SweepConfig))

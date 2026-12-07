@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # First full-batch Shampoo edge-of-stability sweep on CIFAR-4 (1000 examples, 8x8, tanh MLP 5x64).
-# Exponent 1/2 on each side. Same seed (init) and data for every method. CPU, float64.
+# Exponent 1/2 on each side. Same seed (init) and data for every method. One H100 per task, float64
+# (full-rate FP64 on H100; no TF32), deterministic XLA GPU ops so resume and offline replay are bit-exact.
 # 4 methods x 4 learning rates = 16 array tasks, task = 4 * method_idx + lr_idx:
 #   method 0 gd                 GD_LRS
 #   method 1 shampoo instantaneous, 2 shampoo accumulated, 3 shampoo ema (beta 0.99)   SHAMPOO_LRS
@@ -14,10 +15,11 @@
 #SBATCH --output=logs/%A_%a.log
 #SBATCH --error=logs/%A_%a.log
 #SBATCH --open-mode=append
-#SBATCH --partition=kempner_cpu
+#SBATCH --partition=kempner_h100
 #SBATCH --account=kempner_sham_lab
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=8G
+#SBATCH --mem=32G
 #SBATCH --time=02:00:00
 #SBATCH --array=0-15
 #SBATCH --no-requeue
@@ -81,5 +83,7 @@ fi
 echo "task=$TASK_ID run=$RUN_ID method=$METHOD lr=$LR steps=$STEPS resume_from=${LATEST_STEP:-none} output=$RUN_DIR commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "${DRY_RUN:-0}" == 1 ]]; then printf 'command='; printf '%q ' "${CMD[@]}"; printf '\n'; exit 0; fi
 cd "$REPO_ROOT"
-export JAX_PLATFORMS=cpu OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+# cuda, not a fallback list: a task that lands without a GPU fails instead of silently running on CPU.
+export JAX_PLATFORMS=cuda OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 exec "${CMD[@]}"

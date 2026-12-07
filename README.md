@@ -62,10 +62,15 @@ source of truth; `--wandb-project` (launcher: `WANDB_PROJECT=...`) mirrors scala
   residuals, tolerance $10^{-6}$ relative, up to 4 restarts, warm start from the previous eigenvectors (Central
   Flows' idea). Unconverged results are kept and flagged. EOS used cold-started ARPACK on a 5,000-example
   subset; we use the exact training objective.
-- **Precision/platform:** float64 on CPU (`kempner_cpu`, `kempner_sham_lab`). This removes the TF32 HVP
-  errors documented in cbs-long-runs (6–8%) and the problem is tiny.
-  `blas_threads.py` pins OpenBLAS to one thread: on a loaded node its thread pool made each 65×65
-  `eigh` take ~1 s instead of 0.3 ms (one update took 6 s, now ~25 ms).
+- **Precision/platform:** float64 on one H100 per run (`kempner_h100`, `kempner_sham_lab`, as in
+  cbs-long-runs). H100 FP64 is full rate and float64 never uses TF32, which removes the TF32 HVP errors
+  documented in cbs-long-runs (6–8%). `JAX_PLATFORMS=cuda` (no CPU fallback) and
+  `--xla_gpu_deterministic_ops=true`, so resume and offline replay are bit-exact on GPU. A GPU run and a CPU
+  run of the same config agree only to roundoff, which the edge-of-stability dynamics amplify: replay a GPU
+  run's checkpoints on a GPU. The pilots below ran on CPU (the login node has no GPU and no GPU jobs were
+  launched); the GPU path is not yet exercised, so start with the short check under *Reproducing*.
+  `blas_threads.py` pins OpenBLAS to one thread for the CPU path: on a loaded node its thread pool made each
+  65×65 `eigh` take ~1 s instead of 0.3 ms (one update took 6 s, now ~25 ms).
 - **Checkpoints** are atomic `.npz` (params, full optimizer state with factors, ridges and counters, previous
   update, warm-start vectors, timers) rather than orbax: the state is ~3 MB. Training holds no evolving RNG
   state (init uses `seed`, data `selection_seed`, solver start vectors fold the step into `seed`), so resuming is
@@ -93,7 +98,7 @@ source of truth; `--wandb-project` (launcher: `WANDB_PROJECT=...`) mirrors scala
   orbax checkpoints every 5%; separate Slurm jobs run power iteration or Lanczos on fixed samples and save
   spectra or eigenvector masses, not full vectors.
 
-**Measured here** (29,252 parameters, float64, one CPU process):
+**Measured here** (29,252 parameters, float64, one CPU process; GPU timings not yet measured):
 - Costs: gradient 11 ms, HVP 20 ms, one update ~25 ms. One warm-started top-5 solve takes 65 products, ~3 s
   for $H$ or $S$; a measurement of both plus accuracies takes ~6–8 s (~20 s with 4 jobs on a loaded login node).
 - Per 1000 updates at `eig_every=50`: ~25–50 s of training and ~2–3 min of diagnostics. Curvature is about
@@ -138,7 +143,7 @@ See `figures/pilot_scan_500/` (outputs in `/n/netscratch/kempner_sham_lab/Everyo
 ```bash
 cd /n/home11/erolstad/projects/MIT_18.S995/shampoo-eos
 PY=/n/netscratch/kempner_sham_lab/Everyone/erolstad/venvs/jax/bin/python
-export JAX_PLATFORMS=cpu
+export JAX_PLATFORMS=cpu   # the pilots and checks below ran on CPU (login node); sweep runs use GPU
 # CIFAR-10 binary (once): cave.cs.toronto.edu/kriz/cifar-10-binary.tar.gz, MD5 c32a1d4ab5d03f1284b67883e8d87530,
 # extracted to /n/netscratch/kempner_sham_lab/Everyone/erolstad/data/cifar10/cifar-10-batches-bin
 $PY tests/check_curvature.py                          # dense checks, ~1 min
@@ -160,13 +165,19 @@ $PY train.py --output-root $OUT/resume_check/b --steps 50 $A
 $PY train.py --output-root $OUT/resume_check/b --steps 100 --load-checkpoint \
   $OUT/resume_check/b/shampoo-ema0.99-lr0.0001-seed0/ckpts/50.npz $A
 
-# Sweep (commit first: tasks read the checkout when they start)
+# Sweep (commit first: tasks read the checkout when they start). One H100 per task.
 DRY_RUN=1 TASK_ID=5 bash sweep.sh
-sbatch sweep.sh                  # 16 tasks x 1000 updates, ~5 min each on kempner_cpu
+# First GPU check: 2 tasks (GD, EMA at the largest lr), 100 updates, into a separate output root
+OUTPUT_ROOT=/n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/gpu_check STEPS=100 EIG_EVERY=25 \
+  sbatch --array=3,15 --time=00:20:00 sweep.sh
+sbatch sweep.sh                  # 16 tasks x 1000 updates
 STEPS=3000 sbatch sweep.sh       # later: extends every run from its 1000-update checkpoint
 $PY plot.py --root /n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/runs --name sweep_1000
 
-# Offline curvature at every step of a window (replays from the nearest checkpoint)
+# Offline curvature at every step of a window (replays from the nearest checkpoint). Replay on the platform
+# the run trained on (GPU for sweep runs), e.g. inside
+#   sbatch -p kempner_h100 -A kempner_sham_lab --gres=gpu:1 -c 4 --mem=32G -t 01:00:00 --wrap "cd $PWD && \
+#     JAX_PLATFORMS=cuda XLA_FLAGS=--xla_gpu_deterministic_ops=true $PY analyze.py ..."
 $PY analyze.py --run-dir /n/netscratch/kempner_sham_lab/Everyone/erolstad/shampoo_eos/runs/shampoo-instantaneous-lr1e-4-seed0 \
   --steps $(seq 900 1000) --tag every_step_900_1000
 ```

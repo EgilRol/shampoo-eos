@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Statistic-component ablation of population-gradient, exponent-1/2 EMA Shampoo on the linear-regression model
-# of shampoo-eos.tex (linreg/run.py). Closed-form numpy, float64, CPU; one cell (B, lr) takes ~5 s, so one job
-# runs the whole grid (JOBS cells in parallel) and then writes the figures into the repo (figures/linreg_<SWEEP>/).
+# of shampoo-eos.tex. One H100, float64, deterministic XLA GPU ops (as sweep.sh). The job runs, in order:
+#   1. linreg/check.py      closed-form checks (Monte Carlo L_B, R_B; decomposition; kappa_* at W = 0); stops the job on failure
+#   2. linreg/run.py        the whole grid as one jitted program (scan over steps, vmap over cells x variants)
+#   3. linreg/plot_ablation.py   figures into the repo: figures/linreg_<SWEEP>/
 # Grid: BATCHES x LR_RATIOS, lr = ratio * eta_crit(B) (noise-only equilibrium threshold of the tex). Fixed:
 # N=8, cond(S0)=cond(S1)=10, sigma2=1, R(W_0)=10, beta=0.99, seed 0 (covariances and W_0 shared by every cell).
 # At W_0 the mean/sampling trace ratio is ~B/N^2, so B=4, 32, 256 start sampling-, balanced- and mean-dominated.
-# Submit from the repository root: sbatch linreg/sweep.sh     (or run directly: bash linreg/sweep.sh, ~1-2 min)
-# Dry run: DRY_RUN=1 bash linreg/sweep.sh
+# Submit from the repository root: sbatch linreg/sweep.sh      Dry run: DRY_RUN=1 bash linreg/sweep.sh
 # Overrides: SWEEP (output/figure name), BATCHES, LR_RATIOS, STEPS, BETA, N, COND0, COND1, SIGMA2, INIT_LOSS, SEED,
-#   OUTPUT_ROOT, JOBS, PYTHON_BIN. Completed cells are skipped unless FORCE=1 (a rerun overwrites the cell).
+#   OUTPUT_ROOT, PYTHON_BIN. Rerunning overwrites the sweep's cells.
 #SBATCH --job-name=shampoo-linreg-ablation
 #SBATCH --output=logs/%j.log
 #SBATCH --error=logs/%j.log
 #SBATCH --open-mode=append
-#SBATCH --partition=shared
-#SBATCH --account=sham_lab
+#SBATCH --partition=kempner_h100
+#SBATCH --account=kempner_sham_lab
+#SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=8G
+#SBATCH --mem=32G
 #SBATCH --time=00:30:00
 #SBATCH --no-requeue
 
@@ -24,9 +26,6 @@ set -euo pipefail
 SWEEP="${SWEEP:-base}"
 BATCHES=(${BATCHES:-4 32 256})
 LR_RATIOS=(${LR_RATIOS:-0.25 0.5 0.9 1.1 2 4})
-STEPS="${STEPS:-3000}"
-BETA="${BETA:-0.99}"
-JOBS="${JOBS:-${SLURM_CPUS_PER_TASK:-2}}"
 
 # Under sbatch, BASH_SOURCE is Slurm's spool copy, so take the repo from the submit dir.
 REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}}"
@@ -43,27 +42,22 @@ if [[ -n "${SLURM_JOB_ID:-}" ]]; then
   [[ -f "$REPO_ROOT/logs/$SLURM_JOB_ID.log" ]] && mv "$REPO_ROOT/logs/$SLURM_JOB_ID.log" "$JOB_LOG_DIR/task_0.log"
 fi
 
-PROBLEM_ARGS=(--problem.n "${N:-8}" --problem.cond0 "${COND0:-10}" --problem.cond1 "${COND1:-10}"
-              --problem.sigma2 "${SIGMA2:-1}" --problem.init-loss "${INIT_LOSS:-10}" --problem.seed "${SEED:-0}")
-CMDS=()
-for B in "${BATCHES[@]}"; do
-  for R in "${LR_RATIOS[@]}"; do
-    RUN_ID="B${B}-r${R}-seed${SEED:-0}"
-    if [[ "${FORCE:-0}" != 1 ]] && grep -qs '"status": "completed"' "$OUTPUT_ROOT/$RUN_ID/status.json"; then
-      echo "skip $RUN_ID (completed)"; continue
-    fi
-    CMDS+=("$(printf '%q ' "$PYTHON_BIN" -u "$REPO_ROOT/linreg/run.py" --output-root "$OUTPUT_ROOT" --run-id "$RUN_ID" \
-              --batch "$B" --lr-ratio "$R" --beta "$BETA" --steps "$STEPS" "${PROBLEM_ARGS[@]}")")
-  done
-done
+CHECK=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/check.py")
+RUN=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/run.py" --output-root "$OUTPUT_ROOT"
+     --batches "${BATCHES[@]}" --lr-ratios "${LR_RATIOS[@]}" --steps "${STEPS:-3000}" --beta "${BETA:-0.99}"
+     --problem.n "${N:-8}" --problem.cond0 "${COND0:-10}" --problem.cond1 "${COND1:-10}" --problem.sigma2 "${SIGMA2:-1}"
+     --problem.init-loss "${INIT_LOSS:-10}" --problem.seed "${SEED:-0}")
 PLOT=("$PYTHON_BIN" "$REPO_ROOT/linreg/plot_ablation.py" --root "$OUTPUT_ROOT" --name "linreg_$SWEEP")
-echo "sweep=$SWEEP cells_to_run=${#CMDS[@]} jobs=$JOBS output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "sweep=$SWEEP cells=$(( ${#BATCHES[@]} * ${#LR_RATIOS[@]} )) output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
-  printf 'command=%s\n' "${CMDS[@]}"; printf 'plot='; printf '%q ' "${PLOT[@]}"; printf '\n'; exit 0
+  for c in CHECK RUN PLOT; do declare -n a="$c"; printf '%s=' "${c,,}"; printf '%q ' "${a[@]}"; printf '\n'; done
+  exit 0
 fi
 cd "$REPO_ROOT"
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+# cuda, not a fallback list: a job that lands without a GPU fails instead of silently running on CPU.
+export JAX_PLATFORMS=cuda OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
+export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 mkdir -p "$OUTPUT_ROOT"
-# Each cell prints its block at the end, so parallel output does not interleave within a cell.
-printf '%s\n' "${CMDS[@]}" | xargs -P "$JOBS" -I{} sh -c 'out=$({} 2>&1); s=$?; printf "%s\n" "$out"; exit $s'
+"${CHECK[@]}"
+"${RUN[@]}"
 "${PLOT[@]}"

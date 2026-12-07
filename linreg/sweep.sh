@@ -4,11 +4,13 @@
 #   1. linreg/check.py      closed-form checks (Monte Carlo L_B, R_B; decomposition; kappa_* at W = 0); stops the job on failure
 #   2. linreg/run.py        the whole grid as one jitted program (scan over steps, vmap over cells x variants)
 #   3. linreg/plot_ablation.py   figures into the repo: figures/linreg_<SWEEP>/
-# Grid: BATCHES x LR_RATIOS, lr = ratio * eta_crit(B) (noise-only equilibrium threshold of the tex). Fixed:
-# N=8, cond(S0)=cond(S1)=10, sigma2=1, R(W_0)=10, beta=0.99, seed 0 (covariances and W_0 shared by every cell).
-# At W_0 the mean/sampling trace ratio is ~B/N^2, so B=4, 32, 256 start sampling-, balanced- and mean-dominated.
+# Grid: batch sizes x LR_RATIOS, lr = ratio * eta_crit(B) (noise-only equilibrium threshold of the tex). Fixed:
+# N=64, cond(S0)=cond(S1)=10, sigma2=1, R(W_0)=10, beta=0.99, seed 0 (covariances and W_0 shared by every cell).
+# Batch sizes: BATCH_RATIOS = B/N^2 (default 1/16 1/2 4 -> B = 256 2048 16384 at N=64), because at W_0 the
+# mean/sampling trace ratio is ~B/N^2: the three start sampling-, balanced- and mean-dominated for any N.
+# BATCHES (absolute B) overrides BATCH_RATIOS.
 # Submit from the repository root: sbatch linreg/sweep.sh      Dry run: DRY_RUN=1 bash linreg/sweep.sh
-# Overrides: SWEEP (output/figure name), BATCHES, LR_RATIOS, STEPS, BETA, N, COND0, COND1, SIGMA2, INIT_LOSS, SEED,
+# Overrides: SWEEP (output/figure name), BATCH_RATIOS, BATCHES, LR_RATIOS, STEPS, BETA, N, COND0, COND1, SIGMA2, INIT_LOSS, SEED,
 #   OUTPUT_ROOT, PYTHON_BIN. Rerunning overwrites the sweep's cells.
 #SBATCH --job-name=shampoo-linreg-ablation
 #SBATCH --output=logs/%j.log
@@ -19,12 +21,13 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --time=00:30:00
+#SBATCH --time=01:30:00
 #SBATCH --no-requeue
 
 set -euo pipefail
 SWEEP="${SWEEP:-base}"
-BATCHES=(${BATCHES:-4 32 256})
+BATCH_ARGS=(--batch-ratios ${BATCH_RATIOS:-0.0625 0.5 4})
+[[ -n "${BATCHES:-}" ]] && BATCH_ARGS=(--batches $BATCHES)
 LR_RATIOS=(${LR_RATIOS:-0.25 0.5 0.9 1.1 2 4})
 
 # Under sbatch, BASH_SOURCE is Slurm's spool copy, so take the repo from the submit dir.
@@ -44,11 +47,11 @@ fi
 
 CHECK=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/check.py")
 RUN=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/run.py" --output-root "$OUTPUT_ROOT"
-     --batches "${BATCHES[@]}" --lr-ratios "${LR_RATIOS[@]}" --steps "${STEPS:-3000}" --beta "${BETA:-0.99}"
-     --problem.n "${N:-8}" --problem.cond0 "${COND0:-10}" --problem.cond1 "${COND1:-10}" --problem.sigma2 "${SIGMA2:-1}"
+     "${BATCH_ARGS[@]}" --lr-ratios "${LR_RATIOS[@]}" --steps "${STEPS:-3000}" --beta "${BETA:-0.99}"
+     --problem.n "${N:-64}" --problem.cond0 "${COND0:-10}" --problem.cond1 "${COND1:-10}" --problem.sigma2 "${SIGMA2:-1}"
      --problem.init-loss "${INIT_LOSS:-10}" --problem.seed "${SEED:-0}")
 PLOT=("$PYTHON_BIN" "$REPO_ROOT/linreg/plot_ablation.py" --root "$OUTPUT_ROOT" --name "linreg_$SWEEP")
-echo "sweep=$SWEEP cells=$(( ${#BATCHES[@]} * ${#LR_RATIOS[@]} )) output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "sweep=$SWEEP N=${N:-64} ${BATCH_ARGS[*]} lr_ratios=${LR_RATIOS[*]} output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
   for c in CHECK RUN PLOT; do declare -n a="$c"; printf '%s=' "${c,,}"; printf '%q ' "${a[@]}"; printf '\n'; done
   exit 0

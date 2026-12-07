@@ -1,6 +1,9 @@
 """Statistic-component ablation of population-gradient Shampoo on the linear-regression model, whole grid on GPU.
 
-The grid is batches x lr_ratios (cells). In every cell four optimizer variants run from the same W_0:
+The grid is batches x lr_ratios (cells). Batch sizes are given directly (--batches) or, by default, relative to
+N^2 (--batch-ratios, B = round(ratio * N^2)): at W_0 the mean/sampling trace ratio is ~ B/N^2 and the
+sampling/noise ratio ~ 2 R(W_0)/sigma2 for any N, so fixed B/N^2 keeps the same regimes when N changes.
+In every cell four optimizer variants run from the same W_0:
   full          L_t = EMA(noise) + EMA(sampling) + EMA(mean), R_t likewise
   no-noise      the label-noise component removed from both L_t and R_t
   no-sampling   the finite-batch sampling component removed from both sides
@@ -33,8 +36,8 @@ removing <component> would take from the same W_t with the full run's component 
 compared with the full update D: ||D_a||, ||D_a|| / ||D||, cosine and angle (degrees) between D_a and D,
 and the actual one-step change R(W_t + D_a) - R(W_t). The full trajectory always advances with D: the scan
 carry never depends on the diagnostics. Checked per cell (status.json "checks"): the full run with and without
-diagnostics agrees bit for bit (trajectory, metrics, status; a failure would mean XLA compiled the shared ops
-differently); at t = 0 each D_a equals the corresponding ablated run's first update to 1e-12 relative (they
+diagnostics agrees bit for bit (every per-step metric, including the checksum W_checksum = <W_t, M> with a fixed
+random M, the final W and status; a failure would mean XLA compiled the shared ops differently); at t = 0 each D_a equals the corresponding ablated run's first update to 1e-12 relative (they
 come from different compiled programs, so bitwise equality is not required); component sums match the boxed
 statistics to 1e-10 relative.
 
@@ -79,7 +82,8 @@ SUM_TOL = 1e-10
 
 @dataclass
 class SweepConfig:
-    batches: tuple[int, ...] = (4, 32, 256)  # B in the expected statistics (the update always uses the population gradient)
+    batches: tuple[int, ...] = ()  # B in the expected statistics (the update always uses the population gradient); empty: batch_ratios
+    batch_ratios: tuple[float, ...] = (0.0625, 0.5, 4.0)  # B / N^2 when batches is empty (start sampling-, balanced-, mean-dominated)
     lr_ratios: tuple[float, ...] = (0.25, 0.5, 0.9, 1.1, 2.0, 4.0)  # lr / eta_crit(B)
     beta: float = 0.99  # EMA parameter
     steps: int = 3000
@@ -127,6 +131,7 @@ def make_simulate(model, cfg, diagnostics):
     beta, W0 = cfg.beta, model.W0
     loss0 = model.excess(W0)
     ones = jnp.ones(3)
+    CHK = jnp.asarray(np.random.default_rng(12345).standard_normal(W0.shape))  # fixed weights of the W checksum
     abl_keep = [jnp.array(KEEP[f"no-{a}"]) for a in COMPONENTS]
 
     def masked_sum(stack, keep):
@@ -142,7 +147,7 @@ def make_simulate(model, cfg, diagnostics):
 
     def run(lr, B, keep):
         def step(carry, t):
-            W, eL, eR, bLe, bRe, prev, alive, code, stop = carry
+            W, eL, eR, bLe, bRe, prev, alive, code, stop, upd0, hyp0 = carry
             Wc = jnp.where(alive, W, W0)  # placeholder after a stop; those steps are discarded
             loss = model.excess(Wc)
             div = ~jnp.isfinite(loss) | (loss > cfg.max_loss_ratio * loss0)
@@ -165,7 +170,7 @@ def make_simulate(model, cfg, diagnostics):
             sL, sR = model.side_sharpness(Li, "L"), model.side_sharpness(Ri, "R")
             m = dict(loss=loss, dloss=model.excess(Wc + update) - loss, sharp=sL * sR, lr_sharp=lr * sL * sR,
                      sharp_L=sL, sharp_R=sR, grad_norm=jnp.linalg.norm(G), update_norm=jnp.linalg.norm(update),
-                     W_norm=jnp.linalg.norm(Wc), update_cos=jnp.where(first, jnp.nan, cos(update, prev)),
+                     W_norm=jnp.linalg.norm(Wc), W_checksum=jnp.sum(Wc * CHK), update_cos=jnp.where(first, jnp.nan, cos(update, prev)),
                      L_eig_min=wL[0], L_eig_max=wL[-1], R_eig_min=wR[0], R_eig_max=wR[-1])
             for side, e in (("L", eL_n), ("R", eR_n)):
                 tr = jnp.trace(e, axis1=1, axis2=2)
@@ -175,7 +180,8 @@ def make_simulate(model, cfg, diagnostics):
                     m[f"frac_{side}_{c}"] = tr[i] / tr.sum()
             m |= dict(sum_err_L=rel_err(masked_sum(eL_n, ones), bLe_n), sum_err_R=rel_err(masked_sum(eR_n, ones), bRe_n),
                       inst_sum_err_L=rel_err(masked_sum(Lc, ones), bL), inst_sum_err_R=rel_err(masked_sum(Rc, ones), bR))
-            out = dict(m=m, W=Wc, update=update)
+            upd0_n = jnp.where(first, update, upd0)
+            hyp0_n = hyp0
             if diagnostics:  # reads the state only; nothing below enters the carry
                 un, hyp_D = jnp.linalg.norm(update), []
                 for a, ka in zip(COMPONENTS, abl_keep):
@@ -189,17 +195,19 @@ def make_simulate(model, cfg, diagnostics):
                           f"hyp_{a}_cos": nan(cs), f"hyp_{a}_angle": nan(jnp.degrees(jnp.arccos(jnp.clip(cs, -1, 1)))),
                           f"hyp_{a}_dloss": nan(model.excess(Wc + D) - loss)}
                     hyp_D.append(nan(D))
-                out["hyp_D"] = jnp.stack(hyp_D)
+                hyp0_n = jnp.where(first, jnp.stack(hyp_D), hyp0)
             sel = lambda new, old: jnp.where(ok, new, old)
             carry = (sel(Wc + update, W), sel(eL_n, eL), sel(eR_n, eR), sel(bLe_n, bLe), sel(bRe_n, bRe),
-                     sel(update, prev), ok, new_code, new_stop)
-            return carry, out
+                     sel(update, prev), ok, new_code, new_stop, upd0_n, hyp0_n)
+            return carry, dict(m=m)
 
         n = W0.shape[0]
         z3, z = jnp.zeros((3, n, n)), jnp.zeros((n, n))
-        init = (W0, z3, z3, z, z, z, jnp.array(True), jnp.array(0, jnp.int32), jnp.array(cfg.steps, jnp.int64))
+        init = (W0, z3, z3, z, z, z, jnp.array(True), jnp.array(0, jnp.int32), jnp.array(cfg.steps, jnp.int64),
+                z, jnp.full((3, n, n), jnp.nan))
         final, outs = jax.lax.scan(step, init, jnp.arange(cfg.steps, dtype=jnp.int64))
-        return dict(code=final[7], stop=final[8]), outs
+        # Only scalars per step; matrices only at the end (W) and at t = 0 (the update and the hypothetical D_a).
+        return dict(code=final[7], stop=final[8], W=final[0], upd0=final[9], hyp0=final[10]), outs
 
     return jax.jit(jax.vmap(run))
 
@@ -234,15 +242,20 @@ def write_metrics(path, outs, i, n_valid):
 
 
 def main(cfg: SweepConfig):
-    if (min(cfg.batches) < 1 or cfg.steps < 1 or not (0 <= cfg.beta < 1) or min(cfg.lr_ratios) <= 0
+    if ((cfg.batches and min(cfg.batches) < 1) or (not cfg.batches and min(cfg.batch_ratios) <= 0) or cfg.steps < 1 or not (0 <= cfg.beta < 1) or min(cfg.lr_ratios) <= 0
             or len(set(cfg.batches)) != len(cfg.batches) or len(set(cfg.lr_ratios)) != len(cfg.lr_ratios)):
         raise ValueError(f"invalid config {cfg}")
     model = cfg.problem.build()
-    cells = [(B, r) for B in cfg.batches for r in cfg.lr_ratios]
+    n = cfg.problem.n
+    batches = cfg.batches or tuple(max(1, round(q * n * n)) for q in cfg.batch_ratios)
+    if len(set(batches)) != len(batches):
+        raise ValueError(f"duplicate batch sizes {batches}")
+    cells = [(B, r) for B in batches for r in cfg.lr_ratios]
     lrs = np.array([r * model.eta_crit(B) for B, r in cells])
     Bs = np.array([float(B) for B, _ in cells])
     C = len(cells)
-    print(f"cells={C} steps={cfg.steps} beta={cfg.beta} devices={jax.devices()}", flush=True)
+    print(f"N={n} batches={batches} (B/N^2 = {[round(B / n / n, 4) for B in batches]}) lr_ratios={cfg.lr_ratios} "
+          f"cells={C} steps={cfg.steps} beta={cfg.beta} devices={jax.devices()}", flush=True)
 
     sim_diag, sim_plain = make_simulate(model, cfg, True), make_simulate(model, cfg, False)
     keep_full = jnp.tile(jnp.array(KEEP["full"]), (C, 1))
@@ -264,7 +277,8 @@ def main(cfg: SweepConfig):
         run_dir.mkdir(parents=True, exist_ok=True)
         for p in run_dir.glob("metrics_*.jsonl"):
             p.unlink()
-        cfg_dict = yaml.safe_load(yaml.safe_dump(config_to_dict(cfg) | dict(run_id=run_id, batch=B, lr_ratio=r)))
+        cfg_dict = yaml.safe_load(yaml.safe_dump(config_to_dict(cfg) | dict(run_id=run_id, batch=B, batch_over_N2=B / n / n,
+                                                                             lr_ratio=r)))
         (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg_dict))
         np.savez(run_dir / "problem.npz", **model.host)
         lr = float(lrs[ci])
@@ -289,15 +303,15 @@ def main(cfg: SweepConfig):
 
         st_p = run_status(fin_p, out_p, ci)
         n_valid = statuses["full"]["step"]
-        same_traj = bool(np.array_equal(out_d["W"][ci], out_p["W"][ci]) and np.array_equal(out_d["update"][ci], out_p["update"][ci]))
+        same_traj = bool(np.array_equal(fin_d["W"][ci], fin_p["W"][ci]) and np.array_equal(fin_d["upd0"][ci], fin_p["upd0"][ci]))
         same_metrics = all(np.array_equal(out_d["m"][k][ci], out_p["m"][k][ci], equal_nan=True) for k in out_p["m"])
-        diff = np.abs(out_d["W"][ci, :n_valid] - out_p["W"][ci, :n_valid])
-        hyp0 = {a: (rel_err_np(out_d["hyp_D"][ci, 0, k], out_a["update"][3 * ci + k, 0])
+        diff = np.abs(out_d["m"]["W_checksum"][ci, :n_valid] - out_p["m"]["W_checksum"][ci, :n_valid])
+        hyp0 = {a: (rel_err_np(fin_d["hyp0"][ci, k], fin_a["upd0"][3 * ci + k])
                     if statuses["full"]["step"] > 0 and statuses[f"no-{a}"]["step"] > 0 else None)
                 for k, a in enumerate(COMPONENTS)}
         checks = dict(diagnostics_trajectory_bitwise_equal=same_traj, diagnostics_metrics_equal=bool(same_metrics),
                       diagnostics_status_equal=st_p == {k: statuses["full"][k] for k in ("status", "step", "reason")},
-                      diagnostics_max_abs_W_diff=float(diff.max()) if diff.size else 0.0,
+                      diagnostics_max_abs_W_checksum_diff=float(diff.max()) if diff.size else 0.0,
                       max_component_sum_rel_err=max_sum_err, hyp_step0_vs_ablated_run_rel_err=hyp0,
                       hyp_step0_tol=HYP_TOL, component_sum_tol=SUM_TOL)
         checks["passed"] = bool(same_traj and same_metrics and checks["diagnostics_status_equal"] and max_sum_err < SUM_TOL

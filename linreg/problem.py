@@ -40,7 +40,7 @@ COMPONENTS = ("noise", "sampling", "mean")
 
 @dataclass(frozen=True)
 class Problem:
-    n: int = 8  # N: W is N x N
+    n: int = 64  # N: W is N x N
     cond0: float = 10.0  # condition number of S0
     cond1: float = 10.0  # condition number of S1
     sigma2: float = 1.0  # label-noise variance

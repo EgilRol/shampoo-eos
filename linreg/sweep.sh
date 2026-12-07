@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Statistic-component ablation of population-gradient, exponent-1/2 EMA Shampoo on the linear-regression model
 # of shampoo-eos.tex. One H100, float64, deterministic XLA GPU ops (as sweep.sh). The job runs, in order:
-#   1. linreg/check.py      closed-form checks (Monte Carlo L_B, R_B; decomposition; kappa_* at W = 0); stops the job on failure
-#   2. linreg/run.py        the whole grid as one jitted program (scan over steps, vmap over cells x variants)
-#   3. linreg/plot_ablation.py   figures into the repo: figures/linreg_<SWEEP>/
+#   0. linreg/check.py      only with RUN_CHECK=1: closed-form checks (Monte Carlo L_B, R_B; decomposition;
+#                           kappa_* at W = 0); stops the job on failure. Run it once after changing problem.py.
+#   1. linreg/run.py        the whole grid as one jitted program (scan over steps, vmap over cells x variants)
+#   2. linreg/plot_ablation.py   figures into the repo: figures/linreg_<SWEEP>/
 # Grid: batch sizes x LR_RATIOS, lr = ratio * eta_crit(B) (noise-only equilibrium threshold of the tex). Fixed:
 # N=64, cond(S0)=cond(S1)=10, sigma2=1, R(W_0)=10, beta=0.99, seed 0 (covariances and W_0 shared by every cell).
 # Batch sizes: BATCH_RATIOS = B/N^2 (default 1/16 1/2 4 -> B = 256 2048 16384 at N=64), because at W_0 the
 # mean/sampling trace ratio is ~B/N^2: the three start sampling-, balanced- and mean-dominated for any N.
 # BATCHES (absolute B) overrides BATCH_RATIOS.
 # Submit from the repository root: sbatch linreg/sweep.sh      Dry run: DRY_RUN=1 bash linreg/sweep.sh
-# Overrides: SWEEP (output/figure name), BATCH_RATIOS, BATCHES, LR_RATIOS, STEPS, BETA, N, COND0, COND1, SIGMA2, INIT_LOSS, SEED,
+# Overrides: RUN_CHECK=1, SWEEP (output/figure name), BATCH_RATIOS, BATCHES, LR_RATIOS, STEPS, BETA, N, COND0, COND1, SIGMA2, INIT_LOSS, SEED,
 #   OUTPUT_ROOT, PYTHON_BIN. Rerunning overwrites the sweep's cells.
 #SBATCH --job-name=shampoo-linreg-ablation
 #SBATCH --output=logs/%j.log
@@ -53,7 +54,8 @@ RUN=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/run.py" --output-root "$OUTPUT_ROOT"
 PLOT=("$PYTHON_BIN" "$REPO_ROOT/linreg/plot_ablation.py" --root "$OUTPUT_ROOT" --name "linreg_$SWEEP")
 echo "sweep=$SWEEP N=${N:-64} ${BATCH_ARGS[*]} lr_ratios=${LR_RATIOS[*]} output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
-  for c in CHECK RUN PLOT; do declare -n a="$c"; printf '%s=' "${c,,}"; printf '%q ' "${a[@]}"; printf '\n'; done
+  CMDS=(RUN PLOT); [[ "${RUN_CHECK:-0}" == 1 ]] && CMDS=(CHECK RUN PLOT)
+  for c in "${CMDS[@]}"; do declare -n a="$c"; printf '%s=' "${c,,}"; printf '%q ' "${a[@]}"; printf '\n'; done
   exit 0
 fi
 cd "$REPO_ROOT"
@@ -61,6 +63,6 @@ cd "$REPO_ROOT"
 export JAX_PLATFORMS=cuda OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 mkdir -p "$OUTPUT_ROOT"
-"${CHECK[@]}"
+if [[ "${RUN_CHECK:-0}" == 1 ]]; then "${CHECK[@]}"; fi
 "${RUN[@]}"
 "${PLOT[@]}"

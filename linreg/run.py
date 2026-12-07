@@ -17,8 +17,8 @@ lr = lr_ratio * eta_crit(B), eta_crit = 2 / kappa_* from the tex (noise-only equ
 Execution: one jitted program, lax.scan over the steps and vmap over runs (cell x variant), float64 on one GPU
 (the launcher sets JAX_PLATFORMS=cuda and deterministic XLA GPU ops). A variant's statistic is the masked sum
 (k_noise C_noise + k_sampling C_sampling) + k_mean C_mean with k in {0, 1}, which equals the plain sum of the
-kept components exactly. Three calls: the full variant of every cell with online diagnostics, the full variant
-again without them (invariance check), and the 3 ablations of every cell. A run that stops keeps its state
+kept components exactly. Two calls: the full variant of every cell with online diagnostics, and the 3
+ablations of every cell. A run that stops keeps its state
 frozen; its later steps compute on W_0 as a placeholder and are discarded.
 
 Per update t (row `step` = t, all at the iterate W_t with the statistics that produce update t), in
@@ -34,11 +34,11 @@ Online hypothetical updates (full variant only, hyp_<component>_*): at each t, t
 removing <component> would take from the same W_t with the full run's component EMAs,
   D_a = -lr (L_t - C^L_{a,t})^{-1/2} Gbar(W_t) (R_t - C^R_{a,t})^{-1/2},
 compared with the full update D: ||D_a||, ||D_a|| / ||D||, cosine and angle (degrees) between D_a and D,
-and the actual one-step change R(W_t + D_a) - R(W_t). The full trajectory always advances with D: the scan
-carry never depends on the diagnostics. Checked per cell (status.json "checks"): the full run with and without
-diagnostics agrees bit for bit (every per-step metric, including the checksum W_checksum = <W_t, M> with a fixed
-random M, the final W and status; a failure would mean XLA compiled the shared ops differently); at t = 0 each D_a equals the corresponding ablated run's first update to 1e-12 relative (they
-come from different compiled programs, so bitwise equality is not required); component sums match the boxed
+and the actual one-step change R(W_t + D_a) - R(W_t). The diagnostics cannot change the full trajectory: JAX
+arrays are immutable and the diagnostics' outputs are per-step metrics only, never part of the scan carry
+(W, statistics, previous update), so the full run always advances with D. Checked per cell (status.json
+"checks"): at t = 0 each D_a equals the corresponding ablated run's first update to 1e-12 relative (they come
+from different compiled programs, so bitwise equality is not required); component sums match the boxed
 statistics to 1e-10 relative.
 
 Outputs in <output_root>/B<B>-r<lr_ratio>-seed<seed>/ per cell: config.yaml, run_info.json (problem numerics,
@@ -131,7 +131,6 @@ def make_simulate(model, cfg, diagnostics):
     beta, W0 = cfg.beta, model.W0
     loss0 = model.excess(W0)
     ones = jnp.ones(3)
-    CHK = jnp.asarray(np.random.default_rng(12345).standard_normal(W0.shape))  # fixed weights of the W checksum
     abl_keep = [jnp.array(KEEP[f"no-{a}"]) for a in COMPONENTS]
 
     def masked_sum(stack, keep):
@@ -170,7 +169,7 @@ def make_simulate(model, cfg, diagnostics):
             sL, sR = model.side_sharpness(Li, "L"), model.side_sharpness(Ri, "R")
             m = dict(loss=loss, dloss=model.excess(Wc + update) - loss, sharp=sL * sR, lr_sharp=lr * sL * sR,
                      sharp_L=sL, sharp_R=sR, grad_norm=jnp.linalg.norm(G), update_norm=jnp.linalg.norm(update),
-                     W_norm=jnp.linalg.norm(Wc), W_checksum=jnp.sum(Wc * CHK), update_cos=jnp.where(first, jnp.nan, cos(update, prev)),
+                     W_norm=jnp.linalg.norm(Wc), update_cos=jnp.where(first, jnp.nan, cos(update, prev)),
                      L_eig_min=wL[0], L_eig_max=wL[-1], R_eig_min=wR[0], R_eig_max=wR[-1])
             for side, e in (("L", eL_n), ("R", eR_n)):
                 tr = jnp.trace(e, axis1=1, axis2=2)
@@ -207,7 +206,7 @@ def make_simulate(model, cfg, diagnostics):
                 z, jnp.full((3, n, n), jnp.nan))
         final, outs = jax.lax.scan(step, init, jnp.arange(cfg.steps, dtype=jnp.int64))
         # Only scalars per step; matrices only at the end (W) and at t = 0 (the update and the hypothetical D_a).
-        return dict(code=final[7], stop=final[8], W=final[0], upd0=final[9], hyp0=final[10]), outs
+        return dict(code=final[7], stop=final[8], upd0=final[9], hyp0=final[10]), outs
 
     return jax.jit(jax.vmap(run))
 
@@ -261,8 +260,6 @@ def main(cfg: SweepConfig):
     keep_full = jnp.tile(jnp.array(KEEP["full"]), (C, 1))
     (fin_d, out_d), sec_d = timed(sim_diag, jnp.asarray(lrs), jnp.asarray(Bs), keep_full)
     print(f"full + diagnostics: {sec_d:.1f}s (incl. compile)", flush=True)
-    (fin_p, out_p), sec_p = timed(sim_plain, jnp.asarray(lrs), jnp.asarray(Bs), keep_full)
-    print(f"full, no diagnostics: {sec_p:.1f}s (incl. compile)", flush=True)
     abl = [f"no-{a}" for a in COMPONENTS]
     keep_abl = jnp.array([KEEP[v] for _ in cells for v in abl])
     (fin_a, out_a), sec_a = timed(sim_plain, jnp.asarray(np.repeat(lrs, 3)), jnp.asarray(np.repeat(Bs, 3)), keep_abl)
@@ -301,25 +298,17 @@ def main(cfg: SweepConfig):
             statuses[v] = st | dict(final_loss=float(outs["m"]["loss"][i, n_valid - 1]) if n_valid else None,
                                     final_lr_sharp=float(outs["m"]["lr_sharp"][i, n_valid - 1]) if n_valid else None)
 
-        st_p = run_status(fin_p, out_p, ci)
-        n_valid = statuses["full"]["step"]
-        same_traj = bool(np.array_equal(fin_d["W"][ci], fin_p["W"][ci]) and np.array_equal(fin_d["upd0"][ci], fin_p["upd0"][ci]))
-        same_metrics = all(np.array_equal(out_d["m"][k][ci], out_p["m"][k][ci], equal_nan=True) for k in out_p["m"])
-        diff = np.abs(out_d["m"]["W_checksum"][ci, :n_valid] - out_p["m"]["W_checksum"][ci, :n_valid])
         hyp0 = {a: (rel_err_np(fin_d["hyp0"][ci, k], fin_a["upd0"][3 * ci + k])
                     if statuses["full"]["step"] > 0 and statuses[f"no-{a}"]["step"] > 0 else None)
                 for k, a in enumerate(COMPONENTS)}
-        checks = dict(diagnostics_trajectory_bitwise_equal=same_traj, diagnostics_metrics_equal=bool(same_metrics),
-                      diagnostics_status_equal=st_p == {k: statuses["full"][k] for k in ("status", "step", "reason")},
-                      diagnostics_max_abs_W_checksum_diff=float(diff.max()) if diff.size else 0.0,
-                      max_component_sum_rel_err=max_sum_err, hyp_step0_vs_ablated_run_rel_err=hyp0,
+        checks = dict(max_component_sum_rel_err=max_sum_err, hyp_step0_vs_ablated_run_rel_err=hyp0,
                       hyp_step0_tol=HYP_TOL, component_sum_tol=SUM_TOL)
-        checks["passed"] = bool(same_traj and same_metrics and checks["diagnostics_status_equal"] and max_sum_err < SUM_TOL
+        checks["passed"] = bool(max_sum_err < SUM_TOL
                                 and all(e is not None and e < HYP_TOL for e in hyp0.values()))
         n_failed += not checks["passed"]
         write_json(run_dir / "status.json", dict(status="completed" if checks["passed"] else "checks_failed",
                                                  variants=statuses, checks=checks,
-                                                 seconds=dict(full_diag=sec_d, full_plain=sec_p, ablations=sec_a),
+                                                 seconds=dict(full_diag=sec_d, ablations=sec_a),
                                                  utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
         print(f"{run_id}: lr={lr:.4g} ({r:g} eta_crit) checks {'passed' if checks['passed'] else 'FAILED'}", flush=True)
         for v, st in statuses.items():

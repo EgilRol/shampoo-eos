@@ -1,0 +1,636 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{microtype}
+
+\newcommand{\E}{\mathbb E}
+\newcommand{\R}{\mathbb R}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\vecop}{vec}
+\DeclareMathOperator{\diag}{diag}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+\allowdisplaybreaks
+
+\begin{document}
+
+\section{Model and population gradient}
+
+Let $W\in\R^{N\times N}$, with $N\geq2$, and set $W^\star=0$.
+The inputs are independent Gaussian vectors
+\[
+x_0\sim\mathcal N(0,\Sigma_0),
+\qquad
+x_1\sim\mathcal N(0,\Sigma_1),
+\]
+where $\Sigma_0,\Sigma_1$ are symmetric positive definite.
+The label noise $\epsilon$ is independent of both inputs and satisfies
+\[
+\E[\epsilon]=0,
+\qquad
+\E[\epsilon^2]=\sigma^2>0.
+\]
+The single-example loss is
+\[
+\ell(W;x_0,x_1,\epsilon)
+=\frac12(x_1^\top W x_0+\epsilon)^2.
+\]
+
+Writing $r=x_1^\top W x_0$, the matrix gradient is
+\[
+G(W)=(r+\epsilon)x_1x_0^\top.
+\]
+Entrywise,
+\begin{align*}
+\E[G(W)_{ij}]
+&=\sum_{k,l}W_{kl}
+  \E[(x_1)_i(x_1)_k]\E[(x_0)_j(x_0)_l]\\
+&=\sum_{k,l}(\Sigma_1)_{ik}W_{kl}(\Sigma_0)_{lj}.
+\end{align*}
+Thus the population gradient is
+\[
+\boxed{\overline G(W)=\Sigma_1W\Sigma_0.}
+\]
+
+The population loss satisfies
+\begin{align*}
+\E[\ell(W)]
+&=\frac12\E[r^2]+\frac12\sigma^2,\\
+\E[r^2\mid x_0]
+&=x_0^\top W^\top\Sigma_1Wx_0,\\
+\E[r^2]
+&=\tr(W^\top\Sigma_1W\Sigma_0).
+\end{align*}
+Consequently, the excess risk above the optimum is
+\[
+\boxed{
+\mathcal R(W)
+=\frac12\tr(W^\top\Sigma_1W\Sigma_0).
+}
+\]
+
+Use column-wise vectorization $w=\vecop(W)$. Then
+\[
+\mathcal R(W)=\frac12w^\top Hw,
+\qquad
+H=\Sigma_0\otimes\Sigma_1.
+\]
+
+\section{Expected minibatch gradient statistics}
+
+For $B$ independent examples, define
+\[
+G_B(W)=\frac1B\sum_{b=1}^B G_b(W).
+\]
+At a fixed $W$, let
+\[
+L_B(W)=\E[G_B(W)G_B(W)^\top],
+\qquad
+R_B(W)=\E[G_B(W)^\top G_B(W)].
+\]
+These expectations are over the hypothetical fresh batch at that fixed
+parameter.
+
+\subsection{Gaussian identities}
+
+For $z\sim\mathcal N(0,\Sigma)$,
+\[
+\E[z_i z_j z_k z_l]
+=\Sigma_{ij}\Sigma_{kl}
++\Sigma_{ik}\Sigma_{jl}
++\Sigma_{il}\Sigma_{jk}.
+\]
+Therefore, for a fixed vector $v$,
+\begin{align*}
+\left(\E[(z^\top v)^2zz^\top]\right)_{ij}
+&=\sum_{k,l}v_kv_l\E[z_i z_j z_k z_l]\\
+&=(v^\top\Sigma v)\Sigma_{ij}
+  +2(\Sigma v)_i(\Sigma v)_j,
+\end{align*}
+so
+\[
+\E[(z^\top v)^2zz^\top]
+=(v^\top\Sigma v)\Sigma+2\Sigma vv^\top\Sigma.
+\]
+Also,
+\begin{align*}
+\left(\E[\|z\|^2zz^\top]\right)_{ij}
+&=\sum_k\E[z_i z_j z_k^2]\\
+&=\Sigma_{ij}\sum_k\Sigma_{kk}
+  +2\sum_k\Sigma_{ik}\Sigma_{kj}.
+\end{align*}
+Define
+\[
+\boxed{
+K_j=\tr(\Sigma_j)\Sigma_j+2\Sigma_j^2,
+\qquad j\in\{0,1\}.
+}
+\]
+Then
+\[
+\E[\|x_j\|^2x_jx_j^\top]=K_j.
+\]
+
+\subsection{Single-example moments}
+
+Since
+\[
+GG^\top=(r+\epsilon)^2\|x_0\|^2x_1x_1^\top,
+\]
+conditioning on $x_0$ gives
+\begin{align*}
+\E[GG^\top\mid x_0]
+={}&\|x_0\|^2
+\Big[
+(x_0^\top W^\top\Sigma_1Wx_0+\sigma^2)\Sigma_1\\
+&\hspace{7em}
++2\Sigma_1Wx_0x_0^\top W^\top\Sigma_1
+\Big].
+\end{align*}
+The scalar coefficient averages to
+\begin{align*}
+\E[\|x_0\|^2x_0^\top W^\top\Sigma_1Wx_0]
+&=\tr\!\left(
+W^\top\Sigma_1W\,\E[\|x_0\|^2x_0x_0^\top]
+\right)\\
+&=\tr(\Sigma_1WK_0W^\top).
+\end{align*}
+The remaining terms satisfy
+\[
+\E[\|x_0\|^2]=\tr(\Sigma_0),
+\qquad
+\E[\|x_0\|^2Wx_0x_0^\top W^\top]=WK_0W^\top.
+\]
+Hence
+\[
+\E[GG^\top]
+=
+\left[
+\tr(\Sigma_1WK_0W^\top)+\sigma^2\tr(\Sigma_0)
+\right]\Sigma_1
++2\Sigma_1WK_0W^\top\Sigma_1.
+\]
+
+For the right statistic,
+\[
+G^\top G=(r+\epsilon)^2\|x_1\|^2x_0x_0^\top.
+\]
+Conditioning on $x_1$ gives
+\begin{align*}
+\E[G^\top G\mid x_1]
+={}&\|x_1\|^2
+\Big[
+(x_1^\top W\Sigma_0W^\top x_1+\sigma^2)\Sigma_0\\
+&\hspace{7em}
++2\Sigma_0W^\top x_1x_1^\top W\Sigma_0
+\Big].
+\end{align*}
+Using the corresponding identities for $x_1$,
+\[
+\E[G^\top G]
+=
+\left[
+\tr(\Sigma_0W^\top K_1W)+\sigma^2\tr(\Sigma_1)
+\right]\Sigma_0
++2\Sigma_0W^\top K_1W\Sigma_0.
+\]
+
+\subsection{Batch moments}
+
+Expand the left statistic:
+\[
+L_B(W)
+=\frac1{B^2}\sum_{b,c=1}^B\E[G_bG_c^\top].
+\]
+For $b\neq c$, independence gives
+\[
+\E[G_bG_c^\top]
+=\overline G(W)\overline G(W)^\top
+=\Sigma_1W\Sigma_0^2W^\top\Sigma_1.
+\]
+There are $B$ diagonal terms and $B(B-1)$ off-diagonal terms. Thus
+\[
+\boxed{
+\begin{aligned}
+L_B(W)
+={}&
+\frac{
+\tr(\Sigma_1WK_0W^\top)+\sigma^2\tr(\Sigma_0)
+}{B}\Sigma_1\\
+&+\frac2B\Sigma_1WK_0W^\top\Sigma_1\\
+&+\left(1-\frac1B\right)
+\Sigma_1W\Sigma_0^2W^\top\Sigma_1.
+\end{aligned}
+}
+\]
+Likewise, $\E[G_b^\top G_c]=
+\Sigma_0W^\top\Sigma_1^2W\Sigma_0$ for $b\neq c$, so
+\[
+\boxed{
+\begin{aligned}
+R_B(W)
+={}&
+\frac{
+\tr(\Sigma_0W^\top K_1W)+\sigma^2\tr(\Sigma_1)
+}{B}\Sigma_0\\
+&+\frac2B\Sigma_0W^\top K_1W\Sigma_0\\
+&+\left(1-\frac1B\right)
+\Sigma_0W^\top\Sigma_1^2W\Sigma_0.
+\end{aligned}
+}
+\]
+
+\section{Population-gradient Shampoo and its local stability threshold}
+
+We use inverse square roots on both sides:
+\[
+W_{t+1}
+=
+W_t-\eta\,\mathsf L_t^{-1/2}
+\Sigma_1W_t\Sigma_0\mathsf R_t^{-1/2}.
+\]
+For EMA statistics with $0\leq\beta<1$, initialize
+\[
+\mathsf L_0=L_B(W_0),
+\qquad
+\mathsf R_0=R_B(W_0),
+\]
+and, for $t\geq1$, update
+\[
+\mathsf L_t=\beta\mathsf L_{t-1}+(1-\beta)L_B(W_t),
+\qquad
+\mathsf R_t=\beta\mathsf R_{t-1}+(1-\beta)R_B(W_t).
+\]
+
+The gradient in the parameter update is the population gradient.
+The finite batch size $B$ specifies the expected statistics.
+
+\subsection{Statistics at the optimum}
+
+Every weight-dependent term in $L_B(W)$ and $R_B(W)$ is quadratic in $W$.
+At $W=0$,
+\[
+\boxed{
+L_*=\frac{\sigma^2\tr(\Sigma_0)}{B}\Sigma_1,
+\qquad
+R_*=\frac{\sigma^2\tr(\Sigma_1)}{B}\Sigma_0.
+}
+\]
+Thus $(0,L_*,R_*)$ is an equilibrium of the EMA algorithm.
+
+
+
+\subsection{Eigenvalues of the linearized parameter update}
+
+Since $L_*$ and $R_*$ are scalar multiples of the covariances,
+\[
+L_*^{-1/2}\Sigma_1
+=
+\sqrt{\frac{B}{\sigma^2\tr(\Sigma_0)}}\,\Sigma_1^{1/2},
+\]
+and
+\[
+R_*^{-1/2}\Sigma_0
+=
+\sqrt{\frac{B}{\sigma^2\tr(\Sigma_1)}}\,\Sigma_0^{1/2}.
+\]
+Consequently, the linearized vector update is
+\[
+\delta w_{t+1}=(I-\eta P_*H)\delta w_t,
+\qquad
+P_*=R_*^{-1/2}\otimes L_*^{-1/2},
+\]
+with
+\[
+P_*H
+=
+\frac{B}{\sigma^2\sqrt{\tr(\Sigma_0)\tr(\Sigma_1)}}
+\left(\Sigma_0^{1/2}\otimes\Sigma_1^{1/2}\right).
+\]
+If $\mu_{0,i},\mu_{1,j}$ are the covariance eigenvalues, its eigenvalues are
+\[
+\kappa_{ij}
+=
+\frac{B\sqrt{\mu_{0,i}\mu_{1,j}}}
+{\sigma^2\sqrt{\tr(\Sigma_0)\tr(\Sigma_1)}}.
+\]
+Their maximum is
+\[
+\boxed{
+\kappa_*=
+\frac{B}{\sigma^2}
+\sqrt{
+\frac{\lambda_{\max}(\Sigma_0)\lambda_{\max}(\Sigma_1)}
+{\tr(\Sigma_0)\tr(\Sigma_1)}
+}.
+}
+\]
+
+The linearized parameter multipliers are $1-\eta\kappa_{ij}$.
+They all have absolute value strictly below one precisely when
+\[
+0<\eta\kappa_*<2.
+\]
+Since the statistic multipliers satisfy $\beta<1$, the resulting
+local asymptotic stability condition is
+\[
+\boxed{
+0<\eta<
+\eta_{\mathrm{crit}}
+=
+\frac{2\sigma^2}{B}
+\sqrt{
+\frac{\tr(\Sigma_0)\tr(\Sigma_1)}
+{\lambda_{\max}(\Sigma_0)\lambda_{\max}(\Sigma_1)}
+}.
+}
+\]
+
+For $\eta>\eta_{\mathrm{crit}}$, the equilibrium is locally unstable.
+At equality, the linearization has a multiplier $-1$ and nonlinear terms
+must be examined. Local instability permits bounded oscillations and
+does not require divergence to infinity.
+
+\section{Time-averaged preconditioners}
+
+For a specified finite trajectory window, write
+\[
+\overline{A(W)}
+=\frac1T\sum_{t=0}^{T-1}A(W_t).
+\]
+This is a time average along one trajectory. Define
+\[
+\bar L_B=\overline{L_B(W)},
+\qquad
+\bar R_B=\overline{R_B(W)}.
+\]
+Linearity of averaging gives
+\[
+\bar L_B=\alpha_L\Sigma_1+\Sigma_1D_L\Sigma_1,
+\qquad
+\bar R_B=\alpha_R\Sigma_0+\Sigma_0D_R\Sigma_0,
+\]
+where
+\[
+\boxed{
+\begin{aligned}
+\alpha_L
+&=
+\frac{
+\tr\!\left(\Sigma_1\overline{WK_0W^\top}\right)
++\sigma^2\tr(\Sigma_0)
+}{B},\\
+\alpha_R
+&=
+\frac{
+\tr\!\left(\Sigma_0\overline{W^\top K_1W}\right)
++\sigma^2\tr(\Sigma_1)
+}{B},\\
+D_L
+&=\frac2B\overline{WK_0W^\top}
++\left(1-\frac1B\right)\overline{W\Sigma_0^2W^\top},\\
+D_R
+&=\frac2B\overline{W^\top K_1W}
++\left(1-\frac1B\right)\overline{W^\top\Sigma_1^2W}.
+\end{aligned}
+}
+\]
+Both $D_L$ and $D_R$ are positive semidefinite.
+
+For frozen $\bar L_B,\bar R_B$, the vector update is
+\[
+w_{t+1}=(I-\eta\bar P H)w_t,
+\qquad
+\bar P=\bar R_B^{-1/2}\otimes\bar L_B^{-1/2}.
+\]
+The eigenvalues of $\bar P H$ are positive, because it is similar to
+$\bar P^{1/2}H\bar P^{1/2}$.
+Its largest eigenvalue is
+\[
+\kappa_{\mathrm{exact}}
+=
+\lambda_{\max}(\bar L_B^{-1/2}\Sigma_1)
+\lambda_{\max}(\bar R_B^{-1/2}\Sigma_0).
+\]
+Hence convergence from every initialization for this frozen linear system
+holds exactly when
+\[
+\boxed{0<\eta<\frac2{\kappa_{\mathrm{exact}}}.}
+\]
+
+\section{Upper bounds on preconditioned sharpness}
+
+\subsection{Generalized Rayleigh quotient}
+
+For any positive definite $L,\Sigma$, the matrix $L^{-1/2}\Sigma$ is
+similar to the symmetric positive definite matrix
+$L^{-1/4}\Sigma L^{-1/4}$.
+Substitute $x=L^{1/4}v$ into its Rayleigh quotient:
+\begin{align*}
+\lambda_{\max}(L^{-1/2}\Sigma)
+&=\max_{x\neq0}
+\frac{x^\top L^{-1/4}\Sigma L^{-1/4}x}{x^\top x}\\
+&=\boxed{
+\max_{v\neq0}\frac{v^\top\Sigma v}{v^\top L^{1/2}v}
+}.
+\end{align*}
+
+We use the order-preserving property of the positive-semidefinite
+square root:
+\[
+A\succeq B\succeq0
+\quad\Longrightarrow\quad
+A^{1/2}\succeq B^{1/2}.
+\]
+
+\subsection{Bound using the scalar contribution}
+
+Since $D_L\succeq0$,
+\[
+\bar L_B\succeq\alpha_L\Sigma_1,
+\qquad
+\bar L_B^{1/2}\succeq\sqrt{\alpha_L}\,\Sigma_1^{1/2}.
+\]
+Writing $\mu_{\max}=\lambda_{\max}(\Sigma_1)$, the covariance
+eigenvalues satisfy
+\[
+\mu_i\leq\sqrt{\mu_{\max}}\sqrt{\mu_i}.
+\]
+Therefore
+\begin{align*}
+\lambda_{\max}(\bar L_B^{-1/2}\Sigma_1)
+&\leq\frac1{\sqrt{\alpha_L}}
+\max_{v\neq0}
+\frac{v^\top\Sigma_1v}{v^\top\Sigma_1^{1/2}v}\\
+&\leq\sqrt{\frac{\lambda_{\max}(\Sigma_1)}{\alpha_L}}.
+\end{align*}
+Applying the same argument on the right and multiplying,
+\[
+\boxed{
+\kappa_{\mathrm{exact}}
+\leq
+\kappa_{\mathrm{scalar}}
+:=
+\sqrt{
+\frac{\lambda_{\max}(\Sigma_0)\lambda_{\max}(\Sigma_1)}
+{\alpha_L\alpha_R}
+}.
+}
+\]
+A sufficient frozen-preconditioner stability condition is thus
+\[
+\boxed{
+0<\eta<
+2\sqrt{
+\frac{\alpha_L\alpha_R}
+{\lambda_{\max}(\Sigma_0)\lambda_{\max}(\Sigma_1)}
+}.
+}
+\]
+
+Since
+\[
+\alpha_L\geq\frac{\sigma^2\tr(\Sigma_0)}{B},
+\qquad
+\alpha_R\geq\frac{\sigma^2\tr(\Sigma_1)}{B},
+\]
+the noise-only upper bound is
+\[
+\kappa_{\mathrm{exact}}
+\leq
+\frac{B}{\sigma^2}
+\sqrt{
+\frac{\lambda_{\max}(\Sigma_0)\lambda_{\max}(\Sigma_1)}
+{\tr(\Sigma_0)\tr(\Sigma_1)}
+}
+=\kappa_*.
+\]
+This bound is attained when all weight-dependent moments vanish.
+
+\subsection{Retaining the directional moments}
+
+Define
+\[
+\boxed{
+F_L=D_L+\alpha_L\Sigma_1^{-1},
+\qquad
+F_R=D_R+\alpha_R\Sigma_0^{-1}.
+}
+\]
+Then
+\[
+\bar L_B=\Sigma_1F_L\Sigma_1,
+\qquad
+\bar R_B=\Sigma_0F_R\Sigma_0.
+\]
+
+Let $f_L=\lambda_{\min}(F_L)>0$. Since $F_L\succeq f_LI$,
+\[
+\bar L_B\succeq f_L\Sigma_1^2,
+\qquad
+\bar L_B^{1/2}\succeq\sqrt{f_L}\,\Sigma_1.
+\]
+The generalized Rayleigh quotient gives
+\[
+\lambda_{\max}(\bar L_B^{-1/2}\Sigma_1)
+\leq
+\max_{v\neq0}
+\frac{v^\top\Sigma_1v}
+{\sqrt{f_L}\,v^\top\Sigma_1v}
+=\frac1{\sqrt{f_L}}.
+\]
+The right-side calculation gives
+\[
+\boxed{
+\kappa_{\mathrm{exact}}
+\leq
+\frac1{\sqrt{\lambda_{\min}(F_L)\lambda_{\min}(F_R)}}.
+}
+\]
+
+\subsection{A lower bound on the smallest eigenvalue using traces}
+
+For a symmetric positive definite $N\times N$ matrix $F$, define
+\[
+t=\tr(F),
+\qquad
+u=\tr(F^2).
+\]
+Let $\kappa=\lambda_{\min}(F)$, with remaining eigenvalues
+$\lambda_2,\ldots,\lambda_N$.
+Cauchy--Schwarz gives
+\begin{align*}
+(t-\kappa)^2
+&=\left(\sum_{i=2}^N\lambda_i\right)^2\\
+&\leq(N-1)\sum_{i=2}^N\lambda_i^2\\
+&=(N-1)(u-\kappa^2).
+\end{align*}
+Rearranging,
+\[
+N\kappa^2-2t\kappa+t^2-(N-1)u\leq0.
+\]
+Thus
+\[
+\boxed{
+\lambda_{\min}(F)\geq
+g(F):=
+\frac{
+\tr(F)-
+\sqrt{(N-1)\left[N\tr(F^2)-(\tr F)^2\right]}
+}{N}.
+}
+\]
+
+For the two factors, the required traces are
+\[
+\begin{aligned}
+t_L&=\tr(D_L)+\alpha_L\tr(\Sigma_1^{-1}),\\
+u_L&=\tr(D_L^2)
++2\alpha_L\tr(D_L\Sigma_1^{-1})
++\alpha_L^2\tr(\Sigma_1^{-2}),\\
+t_R&=\tr(D_R)+\alpha_R\tr(\Sigma_0^{-1}),\\
+u_R&=\tr(D_R^2)
++2\alpha_R\tr(D_R\Sigma_0^{-1})
++\alpha_R^2\tr(\Sigma_0^{-2}).
+\end{aligned}
+\]
+The dependence on $B$ and $\sigma^2$ is given explicitly by the formulas
+for $D_L,D_R,\alpha_L,\alpha_R$ above.
+
+Whenever $g(F_L)>0$ and $g(F_R)>0$,
+\[
+\boxed{
+\kappa_{\mathrm{exact}}
+\leq
+\kappa_{\mathrm{trace}}
+:=
+\frac1{\sqrt{g(F_L)g(F_R)}}.
+}
+\]
+The resulting sufficient frozen-preconditioner stability condition is
+\[
+\boxed{
+0<\eta<
+\frac2N
+\sqrt{
+\left[t_L-\sqrt{(N-1)(Nu_L-t_L^2)}\right]
+\left[t_R-\sqrt{(N-1)(Nu_R-t_R^2)}\right]
+}.
+}
+\]
+Both bracketed terms must be positive.
+Exceeding this sufficient bound alone does not establish instability.
+
+For fixed weight moments, as $B\to\infty$,
+\[
+\alpha_L,\alpha_R\to0,
+\qquad
+F_L\to\overline{W\Sigma_0^2W^\top},
+\qquad
+F_R\to\overline{W^\top\Sigma_1^2W}.
+\]
+The directional-moment bound can therefore retain a positive
+infinite-batch limit.
+
+\end{document}

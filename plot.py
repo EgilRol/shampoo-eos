@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parent
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 BLUES = ["#84b9f3", "#338ced", "#1b64be", "#0e3d7e", "#0b2f61"]  # sequential blue, light -> dark
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-METHOD_ORDER = ["gd", "shampoo-instantaneous", "shampoo-accumulated", "shampoo-ema0.99"]
+METHOD_ORDER = ["gd", "shampoo-instantaneous", "shampoo-accumulated", "shampoo-ema0.9", "shampoo-ema0.95", "shampoo-ema0.99"]
 plt.rcParams.update({"axes.edgecolor": TEXT2, "axes.labelcolor": TEXT, "xtick.color": TEXT2,
                      "ytick.color": TEXT2, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6,
                      "axes.spines.top": False, "axes.spines.right": False, "font.size": 9,

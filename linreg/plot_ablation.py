@@ -64,6 +64,17 @@ def load_cell(d):
                 eta_crit=info["numerics"]["eta_crit"], status=status, m=m)
 
 
+def fmt_B(B):
+    k = int(B).bit_length() - 1
+    return rf"$2^{{{k}}}$" if B >= 100_000 and B == 1 << k else f"{B}"
+
+
+def loss_top(cells, variants=VARIANTS):
+    """Upper axis limit for losses: 30, or 3x the largest logged loss (e.g. B -> infinity runs exceed R(W_0))."""
+    m = max((float(df.loss.max()) for c in cells for v, df in c["m"].items() if v in variants and len(df)), default=10.0)
+    return max(30.0, 3 * m)
+
+
 def col_title(c):
     return rf"$\eta = {c['lr']:g}$" if c["absolute"] else rf"$\eta = {c['r']:g}\,\eta_{{crit}}$"
 
@@ -135,7 +146,7 @@ def training_grid(cells, title, draw, ylabel, fname, out, yscale=None, ylim=None
             if i == 0:
                 ax.set_title(col_title(next(c for c in cells if c["col"] == r)), color=TEXT)
             if j == 0:
-                ax.set_ylabel(f"B = {B}\n{ylabel}")
+                ax.set_ylabel(f"B = {fmt_B(B)}\n{ylabel}")
             if i == len(Bs) - 1:
                 ax.set_xlabel("update t")
     fig.suptitle(title, color=TEXT, fontsize=11)
@@ -167,7 +178,7 @@ def fig_loss(cells, out):
                 line(ax, df, df.loss, VCOLOR[v], lw=1.8 if v == "full" else 1.1, z=3 if v == "full" else 2)
                 end_marker(ax, c, v, df, df.loss)
     training_grid(cells, "Excess population loss $R(W_t)$ (same $W_0$ in every panel; axis floor $10^{-12}$ = converged)",
-                  draw, "excess loss", "1_loss.png", out, yscale="log", ylim=(LOSS_FLOOR, 30),
+                  draw, "excess loss", "1_loss.png", out, yscale="log", ylim=(LOSS_FLOOR, loss_top(cells)),
                   legend_args=(VARIANTS, VCOLOR))
 
 
@@ -216,7 +227,7 @@ def summary_axes(S, nrows, title, row_h=2.5):
     pos = {r: k for k, r in enumerate(rs)}  # evenly spaced categories, so 0.9 and 1.1 do not collide
     split = None if absolute else next((k - 0.5 for k, r in enumerate(rs) if r > 1 and k > 0 and rs[k - 1] < 1), None)
     for j, B in enumerate(Bs):
-        axes[0, j].set_title(f"B = {B}", color=TEXT)
+        axes[0, j].set_title(f"B = {fmt_B(B)}", color=TEXT)
         for ax in axes[:, j]:
             if split is not None:
                 ax.axvline(split, color=TEXT2, lw=1, ls=":")
@@ -246,7 +257,8 @@ def fig_summary_training(S, out):
         full = sb[sb.variant == "full"]
         for k in COMPS:
             axes[2, j].plot(full.col.map(pos), full[f"frac_{k}"], "o-", color=ACOLOR[k], ms=4.5)
-        axes[0, j].set_yscale("log"); decade_ticks(axes[0, j]); axes[0, j].set_ylim(LOSS_FLOOR / 3, 30)
+        axes[0, j].set_yscale("log"); decade_ticks(axes[0, j])
+        axes[0, j].set_ylim(LOSS_FLOOR / 3, max(30.0, 3 * float(S[S.window == "late"].loss.max())))
         axes[1, j].set_ylim(0, 2.6); ref(axes[1, j], 2.0, "2")
         axes[2, j].set_ylim(-0.03, 1.03)
     axes[0, 0].set_ylabel("excess loss\n" + r"($\blacktriangledown$: below $10^{-12}$)")
@@ -360,10 +372,13 @@ def fig_final_loss_vs_B(cells, out):
                 ax.plot(B, to_axis(last), ls, marker="o", color=colors[lr], mfc=mfc or colors[lr], lw=1.8, ms=6)
         ax.axvline(eta_B / lr, color=colors[lr], lw=1, ls=":")
     ax.set_xscale("log"); ax.set_yscale("log")
-    yt = [zero_at] + [10.0 ** e for e in range(-30, 1, 5)]
-    ax.set_yticks(yt, ["0"] + [rf"$10^{{{e}}}$" if e else "1" for e in range(-30, 1, 5)])
+    top = int(np.ceil(np.log10(loss_top(cells, ("full", "no-noise")))))
+    es = list(range(-30, top + 1, 5))
+    ax.set_yticks([zero_at] + [10.0 ** e for e in es], ["0"] + [rf"$10^{{{e}}}$" if e else "1" for e in es])
     ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
-    ax.set_ylim(zero_at / 5, 10)
+    ax.set_ylim(zero_at / 5, 10.0 ** top)
+    Bs = sorted({c["B"] for c in cells})
+    ax.set_xticks(Bs, [fmt_B(B) for B in Bs]); ax.xaxis.set_minor_formatter(NullFormatter())
     ax.axhline(np.sqrt(zero_at * floor), color=TEXT2, lw=0.8, ls=(0, (2, 2)))
     ax.set_xlabel("batch size B")
     ax.set_ylabel(r"excess loss at the last update ($< 10^{-30}$ shown as 0)")
@@ -393,7 +408,7 @@ def fig_shares_variants(cells, B, out):
             if j == 0:
                 axes[i, j].set_ylabel(f"{v}\nshare")
         axes[-1, j].set_xlabel("update t")
-    fig.suptitle(f"B = {B}: component shares of tr $L_t$ tracked by each variant (the removed component is still tracked)",
+    fig.suptitle(f"B = {fmt_B(B)}: component shares of tr $L_t$ tracked by each variant (the removed component is still tracked)",
                  color=TEXT, fontsize=11)
     legend(fig, COMPS, SHARE_COLOR)
     fig.savefig(out / f"shares_variants_B{B}.png", dpi=130)

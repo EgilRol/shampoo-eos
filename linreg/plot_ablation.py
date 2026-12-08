@@ -351,7 +351,7 @@ def fig_loss_sharpness(cells, out, B=256, cols=(0.9, 1.1), xmax=2500):
         top.set_title(f"B = {fmt_B(B)},  " + col_title(c), color=TEXT)
         bot.plot(df.step, df.lr_sharp, color=SERIES[0], lw=1.6)
         bot.set_ylim(0, 2.5)
-        ref(bot, 2.0, "2")
+        ref(bot, 2.0)
         bot.set_xlabel("step", color=TEXT)
         bot.set_xlim(0, xmax)
     top = axes[0, 0]  # shared y: set the log axis once, after plotting

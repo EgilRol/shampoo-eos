@@ -15,6 +15,9 @@ Summaries against lr / eta_crit (one column per B, medians over a window of each
   7_summary_training.png              late window: excess loss, lr * sharpness, full-run component shares
   8_summary_hypothetical_late.png     late window (last 20%): norm ratio, angle, loss ratio of D_a
   9_summary_hypothetical_early.png    early window (first 10%), same panels
+  10_final_loss_full.png              full optimizer: excess loss at its last update against lr / eta_crit, one line
+                                      per B; bar = min-max over the last 10% of updates (the period-2 oscillation);
+                                      hollow = stopped early at the underflow guard
 Details: shares_variants_B<B>.png (shares tracked by every variant, rows = variant); summary.csv; checks.csv.
 """
 import argparse
@@ -32,7 +35,7 @@ import pandas as pd
 import yaml
 from matplotlib.ticker import LogLocator, NullFormatter
 
-from plot import SERIES, TEXT, TEXT2  # repo style (sets rcParams)
+from plot import BLUES, SERIES, TEXT, TEXT2  # repo style (sets rcParams)
 
 plt.rcParams.update({"font.size": 10, "axes.titlesize": 10, "axes.labelsize": 10, "legend.fontsize": 10})
 REPO = Path(__file__).resolve().parents[1]
@@ -278,6 +281,50 @@ def fig_summary_hyp(S, window, out, fname):
     plt.close(fig)
 
 
+def fig_final_loss(cells, out):
+    """Left: every lr (below eta_crit the value only says how far the geometric decay got in `steps` updates).
+    Right: lr > eta_crit only, where the run settles into the edge-of-stability oscillation."""
+    Bs = sorted({c["B"] for c in cells})
+    shades = [BLUES[k] for k in np.linspace(0, len(BLUES) - 1, len(Bs)).round().astype(int)]
+    colors = dict(zip(Bs, shades))
+    rs = sorted({c["r"] for c in cells})
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.3), layout="constrained", gridspec_kw=dict(width_ratios=[1.15, 1]))
+    for k, ax in enumerate(axes):
+        keep = (lambda r: True) if k == 0 else (lambda r: r > 1)
+        for B in Bs:
+            recs = []
+            for c in sorted((c for c in cells if c["B"] == B and keep(c["r"])), key=lambda c: c["r"]):
+                df = c["m"]["full"]
+                tail = df.loss.iloc[-max(1, len(df) // 10):]
+                recs.append((c["r"], df.loss.iloc[-1], tail.min(), tail.max(), vstatus(c, "full")))
+            if not recs:
+                continue
+            r, last, lo, hi, st = map(np.array, zip(*recs))
+            ax.plot(r, last, "-", color=colors[B], lw=1.8, label=f"B = {B}")
+            ax.vlines(r, lo, hi, color=colors[B], lw=5, alpha=0.3)
+            stopped = st == "converged"
+            ax.plot(r[~stopped], last[~stopped], "o", color=colors[B], ms=6.5)
+            ax.plot(r[stopped], last[stopped], "o", mfc="white", mec=colors[B], mew=1.8, ms=6.5)
+        ticks = [x for x in rs if keep(x)]
+        ax.set_xscale("log"); ax.set_yscale("log")
+        ax.set_xticks(ticks, [f"{x:g}" for x in ticks]); ax.xaxis.set_minor_formatter(NullFormatter())
+        ax.yaxis.set_major_locator(LogLocator(base=10, numticks=8)); ax.yaxis.set_minor_formatter(NullFormatter())
+        ax.set_xlabel(r"$\eta/\eta_{crit}(B)$")
+        if k == 0:
+            ax.axvline(1.0, color=TEXT2, lw=1, ls=":")
+            ax.annotate(r"$\eta_{crit}$", (1.0, 0.5), xycoords=("data", "axes fraction"), xytext=(4, 0),
+                        textcoords="offset points", color=TEXT2, fontsize=9)
+            ax.set_ylabel("excess loss at the last update")
+            ax.set_title("all learning rates", color=TEXT)
+        else:
+            ax.set_title(r"zoom: $\eta > \eta_{crit}$ (edge-of-stability oscillation)", color=TEXT)
+            ax.legend(loc="lower right", frameon=False)
+    fig.suptitle("Full optimizer: excess loss at the final update.  Bar = min-max over the last 10% of updates; "
+                 "hollow = stopped at the underflow guard", color=TEXT, fontsize=10.5)
+    fig.savefig(out / "10_final_loss_full.png", dpi=130)
+    plt.close(fig)
+
+
 def fig_shares_variants(cells, B, out):
     cb = [c for c in cells if c["B"] == B]
     rs = sorted({c["r"] for c in cb})
@@ -332,6 +379,7 @@ def main():
     fig_summary_training(S, out)
     fig_summary_hyp(S, "late", out, "8_summary_hypothetical_late.png")
     fig_summary_hyp(S, "early", out, "9_summary_hypothetical_early.png")
+    fig_final_loss(cells, out)
     for B in sorted({c["B"] for c in cells}):
         fig_shares_variants(cells, B, out)
     checks = pd.DataFrame([dict(cell=c["id"], **{k: (json.dumps(v) if isinstance(v, dict) else v)

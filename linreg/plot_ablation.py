@@ -20,6 +20,8 @@ Summaries against lr / eta_crit (one column per B, medians over a window of each
                                       per B; bar = min-max over the last 10% of updates; values < 1e-30 drawn as 0.
                                       For an absolute-lr sweep: against B, one colour per lr, full (solid) and
                                       no-noise (dashed), dotted line where lr = eta_crit(B)
+  11_loss_sharpness_B256.png          write-up figure: full optimizer at B = 256, lr = 0.9 and 1.1 eta_crit, excess loss
+                                      (top) and lr * sharpness (bottom) over the first 2500 updates
 Details: shares_variants_B<B>.png (shares tracked by every variant, rows = variant); summary.csv; checks.csv.
 """
 import argparse
@@ -334,6 +336,40 @@ def fig_summary_hyp(S, window, out, fname):
     plt.close(fig)
 
 
+def fig_loss_sharpness(cells, out, B=256, cols=(0.9, 1.1), xmax=2500):
+    """Write-up figure: full optimizer below / above eta_crit at one batch size; loss row over sharpness row."""
+    cs = [next((c for c in cells if c["B"] == B and np.isclose(c["col"], r) and "full" in c["m"]), None) for r in cols]
+    if any(c is None for c in cs):
+        return
+    fig, axes = plt.subplots(2, len(cs), figsize=(3.6 * len(cs) + 0.6, 5.2), sharex=True, sharey="row",
+                             squeeze=False, layout="constrained")
+    for j, c in enumerate(cs):
+        df = c["m"]["full"]
+        df = df[df.step <= xmax]
+        top, bot = axes[0, j], axes[1, j]
+        top.plot(df.step, df.loss, color=SERIES[0], lw=1.6)
+        top.set_title(f"B = {fmt_B(B)},  " + col_title(c), color=TEXT)
+        bot.plot(df.step, df.lr_sharp, color=SERIES[0], lw=1.6)
+        bot.set_ylim(0, 2.5)
+        ref(bot, 2.0, "2")
+        bot.set_xlabel("step", color=TEXT)
+        bot.set_xlim(0, xmax)
+        if df.step.iloc[-1] < xmax:  # stopped at the loss underflow guard (R < 1e-250)
+            x_out = df.step[df.loss < 1e-80].iloc[0]
+            top.annotate(f"keeps decaying; run stopped at\n$R<10^{{-250}}$ (step {df.step.iloc[-1]})", (x_out, 1e-80),
+                         xytext=(10, 14), textcoords="offset points", ha="left", va="bottom", color=TEXT2, fontsize=9)
+    top = axes[0, 0]  # shared y: set the log axis once, after plotting
+    top.set_yscale("log")
+    top.set_ylim(1e-80, 1e2)
+    top.set_yticks([10.0 ** k for k in range(-80, 1, 20)], [rf"$10^{{{k}}}$" for k in range(-80, 1, 20)])
+    top.set_yticks([10.0 ** k for k in range(-70, 1, 20)], minor=True)
+    top.tick_params(axis="y", which="minor", labelleft=False)
+    axes[0, 0].set_ylabel(r"excess loss $R(W_t)$", color=TEXT)
+    axes[1, 0].set_ylabel(r"$\eta\,\lambda_{\max}(P_tH)$", color=TEXT)
+    fig.savefig(out / f"11_loss_sharpness_B{B}.png", dpi=200)
+    plt.close(fig)
+
+
 def fig_final_loss(cells, out):
     """Excess loss at the final update of the full optimizer against lr / eta_crit; values below 1e-30 are drawn as 0
     (a separate level at the bottom of the log axis). Hollow marker: not settled, i.e. the median loss over the last 5%
@@ -484,6 +520,8 @@ def main():
     fig_summary_hyp(S, "late", out, "8_summary_hypothetical_late.png")
     fig_summary_hyp(S, "early", out, "9_summary_hypothetical_early.png")
     (fig_final_loss_vs_B if cells[0]["absolute"] else fig_final_loss)(cells, out)
+    if not cells[0]["absolute"]:
+        fig_loss_sharpness(cells, out)
     checks = pd.DataFrame([dict(cell=c["id"], **{k: (json.dumps(v) if isinstance(v, dict) else v)
                                                  for k, v in c["status"]["checks"].items()}) for c in cells])
     checks.to_csv(out / "checks.csv", index=False)

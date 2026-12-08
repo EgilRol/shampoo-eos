@@ -2,8 +2,8 @@
 
   plot.py --root <runs dir> --name <figure folder> [--runs <run_id> ...]
 sweep.png: one column per optimizer, learning rates as lines (light -> dark = small -> large):
-  training loss, lr * lambda_max(S_t) against the frozen-preconditioner reference 2, raw lambda_max(H_t)
-  (with 2/lr for GD, where S_t = H_t), and the update norm. A cross marks a run that diverged.
+  training loss, preconditioned sharpness lr * lambda_max(S_t) against the frozen-preconditioner reference 2, and
+  raw sharpness lr * lambda_max(H_t) (reference 2 for GD, where S_t = H_t). A cross marks a run that diverged.
 <run_id>.png: per-run detail (losses, accuracies, top-k lr*lambda(S) and lambda(H), norms, update
   cosine, per-layer ||P_t||_op, solver residuals).
 """
@@ -51,19 +51,26 @@ def ref_line(ax, y, label):
                 ha="left", va="bottom", color=TEXT2, fontsize=8)
 
 
+def method_title(method):
+    if method == "gd":
+        return "Gradient descent"
+    if method.startswith("shampoo-ema"):
+        return rf"Shampoo, $\beta={method.removeprefix('shampoo-ema')}$"
+    return method
+
+
 def sweep_figure(runs, out):
     methods = [m for m in METHOD_ORDER if any(r["method"] == m for r in runs)]
     methods += sorted({r["method"] for r in runs} - set(methods))
     rows = [("Training loss", lambda r: (r["m"].step, r["m"].loss)),
-            (r"$\eta\,\lambda_{\max}(S_t)$", lambda r: (r["c"].step, r["c"].lr_lambda_S)),
-            (r"raw $\lambda_{\max}(H_t)$", lambda r: (r["c"].step, r["c"].H_eigs.str[0]) if "H_eigs" in r["c"] else None),
-            (r"update norm $\|w_{t+1}-w_t\|$", lambda r: (r["m"].step, r["m"].update_norm))]
+            ("preconditioned sharpness", lambda r: (r["c"].step, r["c"].lr_lambda_S)),
+            ("raw sharpness", lambda r: (r["c"].step, r["lr"] * r["c"].H_eigs.str[0]) if "H_eigs" in r["c"] else None)]
     fig, axes = plt.subplots(len(rows), len(methods), figsize=(3.4 * len(methods), 2.5 * len(rows)),
                              sharex=True, squeeze=False, constrained_layout=True)
     for j, method in enumerate(methods):
         group = sorted((r for r in runs if r["method"] == method), key=lambda r: r["lr"])
         colors = BLUES[-len(group):] if len(group) <= len(BLUES) else plt.cm.Blues(np.linspace(0.35, 1, len(group)))
-        axes[0, j].set_title(method, color=TEXT, fontsize=10, pad=34)
+        axes[0, j].set_title(method_title(method), color=TEXT, fontsize=10, pad=34)
         for i, (label, get) in enumerate(rows):
             ax = axes[i, j]
             for r, col in zip(group, colors):
@@ -76,9 +83,8 @@ def sweep_figure(runs, out):
             ax.set_yscale("log")
             if i == 1:
                 ref_line(ax, 2.0, "2")
-            if i == 2 and method.startswith("gd"):
-                for r, col in zip(group, colors):
-                    ax.axhline(2 / r["lr"], color=col, lw=1, ls=":")
+            if i == 2 and method.startswith("gd"):  # lr * lambda_max(H) = 2: GD stability threshold
+                ax.axhline(2.0, color=TEXT2, lw=1, ls=":")
             if j == 0:
                 ax.set_ylabel(label)
             if i == len(rows) - 1:

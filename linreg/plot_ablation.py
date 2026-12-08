@@ -295,7 +295,8 @@ def fig_summary_hyp(S, window, out, fname):
 
 def fig_final_loss(cells, out):
     """Excess loss at the final update of the full optimizer against lr / eta_crit; values below 1e-30 are drawn as 0
-    (a separate level at the bottom of the log axis)."""
+    (a separate level at the bottom of the log axis). Hollow marker: not settled, i.e. the median loss over the last 5%
+    of updates differs by more than 2x from the 5% before (e.g. still regrowing just above eta_crit)."""
     floor, zero_at = 1e-30, 1e-33
     Bs = sorted({c["B"] for c in cells})
     shades = [BLUES[k] for k in np.linspace(0, len(BLUES) - 1, len(Bs)).round().astype(int)]
@@ -308,9 +309,15 @@ def fig_final_loss(cells, out):
         for c in sorted((c for c in cells if c["B"] == B), key=lambda c: c["r"]):
             df = c["m"]["full"]
             tail = df.loss.iloc[-max(1, len(df) // 10):]
-            recs.append((c["r"], df.loss.iloc[-1], tail.min(), tail.max()))
-        r, last, lo, hi = map(np.array, zip(*recs))
-        ax.plot(r, to_axis(last), "o-", color=colors[B], lw=1.8, ms=6.5, label=f"B = {B}")
+            k = max(1, len(df) // 20)
+            a, b = df.loss.iloc[-2 * k:-k].median(), df.loss.iloc[-k:].median()
+            # settled: loss changes < 2x between the windows, or it has decayed below the 0 level and keeps decaying
+            settled = (a > 0 and 0.5 <= b / a <= 2) or (b < floor and b <= a)
+            recs.append((c["r"], df.loss.iloc[-1], tail.min(), tail.max(), settled))
+        r, last, lo, hi, settled = map(np.array, zip(*recs))
+        ax.plot(r, to_axis(last), "-", color=colors[B], lw=1.8, label=f"B = {B}")
+        ax.plot(r[settled], to_axis(last[settled]), "o", color=colors[B], ms=6.5)
+        ax.plot(r[~settled], to_axis(last[~settled]), "o", mfc="white", mec=colors[B], mew=2.5, ms=7.5, zorder=4)
         ax.vlines(r, to_axis(lo), to_axis(hi), color=colors[B], lw=5, alpha=0.3)
     ax.set_xscale("log"); ax.set_yscale("log")
     ticks = rs if len(rs) <= 7 else [x for x in (0.1, 0.25, 0.5, 1, 2, 4, 8) if rs[0] <= x <= rs[-1]]
@@ -326,7 +333,9 @@ def fig_final_loss(cells, out):
                 va="top", textcoords="offset points", color=TEXT2, fontsize=9)
     ax.set_xlabel(r"$\eta/\eta_{crit}(B)$")
     ax.set_ylabel(r"excess loss at the last update ($< 10^{-30}$ shown as 0)")
-    ax.set_title("Full optimizer: final excess loss (bar: min-max over the last 10% of updates)", color=TEXT, fontsize=10.5)
+    ax.set_title("Full optimizer: final excess loss (bar: min-max over the last 10% of updates;\n"
+                 "hollow: not settled, median loss still changing > 2x between the last two 5% windows)",
+                 color=TEXT, fontsize=10.5)
     ax.legend(loc="center right", frameon=False)
     fig.savefig(out / "10_final_loss_full.png", dpi=130)
     plt.close(fig)

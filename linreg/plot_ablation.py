@@ -405,10 +405,7 @@ def fig_final_loss(cells, out):
     ax.annotate(r"$\eta_{crit}$", (1.0, 0.97), xycoords=("data", "axes fraction"), xytext=(-4, 0), ha="right",
                 va="top", textcoords="offset points", color=TEXT2, fontsize=9)
     ax.set_xlabel(r"$\eta/\eta_{crit}(B)$")
-    ax.set_ylabel(r"excess loss at the last update ($< 10^{-30}$ shown as 0)")
-    ax.set_title("Full optimizer: final excess loss (bar: min-max over the last 10% of updates;\n"
-                 "hollow: not settled, median loss still changing > 2x between the last two 5% windows)",
-                 color=TEXT, fontsize=10.5)
+    ax.set_ylabel("excess loss at last update")
     ax.legend(loc="center right", frameon=False)
     fig.savefig(out / "10_final_loss_full.png", dpi=130)
     plt.close(fig)

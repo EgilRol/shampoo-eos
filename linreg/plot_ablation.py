@@ -354,10 +354,6 @@ def fig_loss_sharpness(cells, out, B=256, cols=(0.9, 1.1), xmax=2500):
         ref(bot, 2.0, "2")
         bot.set_xlabel("step", color=TEXT)
         bot.set_xlim(0, xmax)
-        if df.step.iloc[-1] < xmax:  # stopped at the loss underflow guard (R < 1e-250)
-            x_out = df.step[df.loss < 1e-80].iloc[0]
-            top.annotate(f"keeps decaying; run stopped at\n$R<10^{{-250}}$ (step {df.step.iloc[-1]})", (x_out, 1e-80),
-                         xytext=(10, 14), textcoords="offset points", ha="left", va="bottom", color=TEXT2, fontsize=9)
     top = axes[0, 0]  # shared y: set the log axis once, after plotting
     top.set_yscale("log")
     top.set_ylim(1e-80, 1e2)

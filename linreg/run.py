@@ -13,6 +13,8 @@ Every variant uses the population gradient Gbar = S1 W S0 and the update
 with each component C in {noise, sampling, mean} accumulated separately as
   C^L_0 = C^L(W_0),  C^L_t = beta C^L_{t-1} + (1 - beta) C^L(W_t)   (statistics initialized from W_0).
 lr = lr_ratio * eta_crit(B), eta_crit = 2 / kappa_* from the tex (noise-only equilibrium threshold, problem.py).
+Alternatively --lrs gives absolute learning rates used for every B (e.g. to follow B -> infinity at fixed lr, where
+eta_crit ~ 1/B -> 0); cells are then named B<B>-lr<lr>-seed<seed> and lr_ratio = lr / eta_crit(B) is recorded.
 
 Execution: one jitted program, lax.scan over the steps and vmap over runs (cell x variant), float64 on one GPU
 (the launcher sets JAX_PLATFORMS=cuda and deterministic XLA GPU ops). A variant's statistic is the masked sum
@@ -89,6 +91,7 @@ class SweepConfig:
     batches: tuple[int, ...] = ()  # B in the expected statistics (the update always uses the population gradient); empty: batch_ratios
     batch_ratios: tuple[float, ...] = (0.0625, 0.5, 4.0)  # B / N^2 when batches is empty (start sampling-, balanced-, mean-dominated)
     lr_ratios: tuple[float, ...] = (0.25, 0.5, 0.9, 1.1, 2.0, 4.0)  # lr / eta_crit(B)
+    lrs: tuple[float, ...] = ()  # absolute learning rates for every B; overrides lr_ratios when given
     beta: float = 0.99  # EMA parameter
     steps: int = 3000
     problem: Problem = Problem()
@@ -276,18 +279,24 @@ def write_metrics(path, outs, i, n_valid):
 
 def main(cfg: SweepConfig):
     if ((cfg.batches and min(cfg.batches) < 1) or (not cfg.batches and min(cfg.batch_ratios) <= 0) or cfg.steps < 1 or not (0 <= cfg.beta < 1) or min(cfg.lr_ratios) <= 0
-            or len(set(cfg.batches)) != len(cfg.batches) or len(set(cfg.lr_ratios)) != len(cfg.lr_ratios)):
+            or len(set(cfg.batches)) != len(cfg.batches) or len(set(cfg.lr_ratios)) != len(cfg.lr_ratios)
+            or (cfg.lrs and (min(cfg.lrs) <= 0 or len(set(cfg.lrs)) != len(cfg.lrs)))):
         raise ValueError(f"invalid config {cfg}")
     model = cfg.problem.build()
     n = cfg.problem.n
     batches = cfg.batches or tuple(max(1, round(q * n * n)) for q in cfg.batch_ratios)
     if len(set(batches)) != len(batches):
         raise ValueError(f"duplicate batch sizes {batches}")
-    cells = [(B, r) for B in batches for r in cfg.lr_ratios]
-    lrs = np.array([r * model.eta_crit(B) for B, r in cells])
+    absolute = bool(cfg.lrs)
+    if absolute:
+        cells = [(B, lr / model.eta_crit(B)) for B in batches for lr in cfg.lrs]
+        lrs = np.array([lr for _ in batches for lr in cfg.lrs])
+    else:
+        cells = [(B, r) for B in batches for r in cfg.lr_ratios]
+        lrs = np.array([r * model.eta_crit(B) for B, r in cells])
     Bs = np.array([float(B) for B, _ in cells])
     C = len(cells)
-    print(f"N={n} batches={batches} (B/N^2 = {[round(B / n / n, 4) for B in batches]}) lr_ratios={cfg.lr_ratios} "
+    print(f"N={n} batches={batches} (B/N^2 = {[round(B / n / n, 4) for B in batches]}) {'lrs=' + str(cfg.lrs) if absolute else 'lr_ratios=' + str(cfg.lr_ratios)} "
           f"cells={C} steps={cfg.steps} beta={cfg.beta} devices={jax.devices()}", flush=True)
 
     target = max(1, cfg.steps // max(1, cfg.progress_lines))
@@ -310,13 +319,14 @@ def main(cfg: SweepConfig):
     root = Path(cfg.output_root)
     n_failed = 0
     for ci, (B, r) in enumerate(cells):
-        run_id = f"B{B}-r{r:g}-seed{cfg.problem.seed}"
+        run_id = f"B{B}-lr{lrs[ci]:g}-seed{cfg.problem.seed}" if absolute else f"B{B}-r{r:g}-seed{cfg.problem.seed}"
         run_dir = root / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         for p in run_dir.glob("metrics_*.jsonl"):
             p.unlink()
         cfg_dict = yaml.safe_load(yaml.safe_dump(config_to_dict(cfg) | dict(run_id=run_id, batch=B, batch_over_N2=B / n / n,
-                                                                             lr_ratio=r)))
+                                                                             lr_ratio=float(r), lr=float(lrs[ci]),
+                                                                             lr_mode="absolute" if absolute else "ratio")))
         (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg_dict))
         np.savez(run_dir / "problem.npz", **model.host)
         lr = float(lrs[ci])

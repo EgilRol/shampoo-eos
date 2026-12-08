@@ -33,7 +33,11 @@ BETA="${BETA:-0.99}"                   # EMA parameter of the statistics
 N="${N:-64}"                           # W is N x N
 BATCH_RATIOS="${BATCH_RATIOS:-0.0625 0.5 4}"  # B / N^2 (-> B = 256 2048 16384 at N = 64)
 BATCHES="${BATCHES:-}"                 # absolute batch sizes; overrides BATCH_RATIOS when set
-LR_RATIOS="${LR_RATIOS:-0.25 0.5 0.9 1.1 2 4}"  # lr / eta_crit(B)
+LR_RATIOS="${LR_RATIOS:-0.25 0.5 0.9 0.95 1.02 1.05 1.1 1.2 1.5 2 4}"  # lr / eta_crit(B)
+LRS="${LRS:-}"                         # absolute learning rates for every B; overrides LR_RATIOS when set
+# Columns of the over-training figures (summaries always use every cell): values of LR_RATIOS, or of LRS for an
+# absolute sweep; empty = all. Default: 6 ratios, or all columns when LRS is set.
+if [[ -z "${PLOT_COLS+set}" ]]; then PLOT_COLS="0.25 0.5 0.9 1.1 2 4"; [[ -n "$LRS" ]] && PLOT_COLS=""; fi
 COND0="${COND0:-10}"; COND1="${COND1:-10}"     # condition numbers of S0, S1
 SIGMA2="${SIGMA2:-1}"                  # label-noise variance
 INIT_LOSS="${INIT_LOSS:-10}"           # excess loss R(W_0)
@@ -42,6 +46,10 @@ RUN_CHECK="${RUN_CHECK:-0}"            # 1: run linreg/check.py first
 # -------------------------------------------------------------------------------------------------------
 BATCH_ARGS=(--batch-ratios $BATCH_RATIOS)
 [[ -n "$BATCHES" ]] && BATCH_ARGS=(--batches $BATCHES)
+LR_ARGS=(--lr-ratios $LR_RATIOS)
+[[ -n "$LRS" ]] && LR_ARGS=(--lrs $LRS)
+COL_ARGS=()
+[[ -n "$PLOT_COLS" ]] && COL_ARGS=(--cols $PLOT_COLS)
 
 # Under sbatch, BASH_SOURCE is Slurm's spool copy, so take the repo from the submit dir.
 REPO_ROOT="${REPO_ROOT:-${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}}"
@@ -60,11 +68,11 @@ fi
 
 CHECK=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/check.py")
 RUN=("$PYTHON_BIN" -u "$REPO_ROOT/linreg/run.py" --output-root "$OUTPUT_ROOT"
-     "${BATCH_ARGS[@]}" --lr-ratios $LR_RATIOS --steps "$STEPS" --beta "$BETA"
+     "${BATCH_ARGS[@]}" "${LR_ARGS[@]}" --steps "$STEPS" --beta "$BETA"
      --problem.n "$N" --problem.cond0 "$COND0" --problem.cond1 "$COND1" --problem.sigma2 "$SIGMA2"
      --problem.init-loss "$INIT_LOSS" --problem.seed "$SEED")
-PLOT=("$PYTHON_BIN" "$REPO_ROOT/linreg/plot_ablation.py" --root "$OUTPUT_ROOT" --name "linreg_$SWEEP")
-echo "sweep=$SWEEP steps=$STEPS N=$N ${BATCH_ARGS[*]} lr_ratios=$LR_RATIOS output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+PLOT=("$PYTHON_BIN" "$REPO_ROOT/linreg/plot_ablation.py" --root "$OUTPUT_ROOT" --name "linreg_$SWEEP" "${COL_ARGS[@]}")
+echo "sweep=$SWEEP steps=$STEPS N=$N ${BATCH_ARGS[*]} ${LR_ARGS[*]} output=$OUTPUT_ROOT commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
   CMDS=(RUN PLOT); [[ "$RUN_CHECK" == 1 ]] && CMDS=(CHECK RUN PLOT)
   for c in "${CMDS[@]}"; do declare -n a="$c"; printf '%s=' "${c,,}"; printf '%q ' "${a[@]}"; printf '\n'; done

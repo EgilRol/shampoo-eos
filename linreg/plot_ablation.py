@@ -1,9 +1,10 @@
 """Figures for the linear-regression statistic-component ablation (linreg/run.py). PNGs and CSVs go into the repo's
 gitignored figures/<name>/ (cbs rule: figures live in the repo); old PNG/CSV files there are replaced.
 
-  plot_ablation.py --root <sweep output dir> --name <figure folder>
+  plot_ablation.py --root <sweep output dir> --name <figure folder> [--cols <values> ...]
 
-Every "over training" figure has the same layout: rows = batch size B, columns = lr / eta_crit(B).
+Every "over training" figure has the same layout: rows = batch size B, columns = lr / eta_crit(B) (or the absolute lr
+for a sweep run with --lrs). --cols restricts those figures to some columns (the summaries always use every cell).
   1_loss.png              excess loss of the four variants
   2_sharpness.png         lr * lambda_max(P_t H) of the four variants (linear axis, clipped at 4), reference 2
   3_shares.png            full optimizer: share of each EMA component in tr L_t (tr R_t has identical shares:
@@ -16,7 +17,9 @@ Summaries against lr / eta_crit (one column per B, medians over a window of each
   8_summary_hypothetical_late.png     late window (last 20%): norm ratio, angle, loss ratio of D_a
   9_summary_hypothetical_early.png    early window (first 10%), same panels
   10_final_loss_full.png              full optimizer: excess loss at its last update against lr / eta_crit, one line
-                                      per B; bar = min-max over the last 10% of updates; values < 1e-30 drawn as 0
+                                      per B; bar = min-max over the last 10% of updates; values < 1e-30 drawn as 0.
+                                      For an absolute-lr sweep: against B, one colour per lr, full (solid) and
+                                      no-noise (dashed), dotted line where lr = eta_crit(B)
 Details: shares_variants_B<B>.png (shares tracked by every variant, rows = variant); summary.csv; checks.csv.
 """
 import argparse
@@ -55,7 +58,14 @@ def load_cell(d):
     cfg = yaml.safe_load((d / "config.yaml").read_text())
     status = json.loads((d / "status.json").read_text())
     m = {v: pd.read_json(d / f"metrics_{v}.jsonl", lines=True) for v in VARIANTS if (d / f"metrics_{v}.jsonl").exists()}
-    return dict(id=d.name, B=cfg["batch"], r=cfg["lr_ratio"], lr=info["numerics"]["lr"], status=status, m=m)
+    absolute = cfg.get("lr_mode") == "absolute"
+    lr = info["numerics"]["lr"]
+    return dict(id=d.name, B=cfg["batch"], r=cfg["lr_ratio"], lr=lr, absolute=absolute, col=lr if absolute else cfg["lr_ratio"],
+                eta_crit=info["numerics"]["eta_crit"], status=status, m=m)
+
+
+def col_title(c):
+    return rf"$\eta = {c['lr']:g}$" if c["absolute"] else rf"$\eta = {c['r']:g}\,\eta_{{crit}}$"
 
 
 def vstatus(c, v):
@@ -69,7 +79,8 @@ def window_medians(cells):
             for v, df in c["m"].items():
                 n = len(df)
                 x = df.iloc[int(lo * n):max(int(hi * n), int(lo * n) + 1)]
-                rec = dict(cell=c["id"], B=c["B"], lr_ratio=c["r"], lr=c["lr"], window=w, variant=v,
+                rec = dict(cell=c["id"], B=c["B"], lr_ratio=c["r"], lr=c["lr"], col=c["col"], absolute=c["absolute"],
+                           window=w, variant=v,
                            status=vstatus(c, v), rows=len(x))
                 if len(x):
                     rec |= dict(loss=x.loss.median(), lr_sharp=x.lr_sharp.median(),
@@ -103,14 +114,14 @@ def legend(fig, keys, colors, labels=None, ncol=None):
 
 
 def training_grid(cells, title, draw, ylabel, fname, out, yscale=None, ylim=None, refline=None, legend_args=None):
-    """Rows = B, columns = lr / eta_crit; draw(ax, cell) plots one panel."""
-    Bs, rs = sorted({c["B"] for c in cells}), sorted({c["r"] for c in cells})
+    """Rows = B, columns = lr / eta_crit (or absolute lr); draw(ax, cell) plots one panel."""
+    Bs, rs = sorted({c["B"] for c in cells}), sorted({c["col"] for c in cells})
     fig, axes = plt.subplots(len(Bs), len(rs), figsize=(2.75 * len(rs), 2.3 * len(Bs) + 0.9), sharex=True,
                              sharey=True, squeeze=False, layout="constrained")
     for i, B in enumerate(Bs):
         for j, r in enumerate(rs):
             ax = axes[i, j]
-            c = next((c for c in cells if c["B"] == B and c["r"] == r), None)
+            c = next((c for c in cells if c["B"] == B and c["col"] == r), None)
             if c is not None:
                 draw(ax, c)
             if yscale:
@@ -122,7 +133,7 @@ def training_grid(cells, title, draw, ylabel, fname, out, yscale=None, ylim=None
                 ref(ax, *refline)
             ax.set_xlim(0, None)
             if i == 0:
-                ax.set_title(rf"$\eta = {r:g}\,\eta_{{crit}}$", color=TEXT)
+                ax.set_title(col_title(next(c for c in cells if c["col"] == r)), color=TEXT)
             if j == 0:
                 ax.set_ylabel(f"B = {B}\n{ylabel}")
             if i == len(Bs) - 1:
@@ -197,18 +208,20 @@ def fig_hyp(cells, out, key, fname, title, ylabel, **kw):
 
 # ------------------------------------------------------------------ summaries
 def summary_axes(S, nrows, title, row_h=2.5):
-    Bs, rs = sorted(S.B.unique()), sorted(S.lr_ratio.unique())
-    fig, axes = plt.subplots(nrows, len(Bs), figsize=(4.0 * len(Bs), row_h * nrows + 0.9), sharex=True, squeeze=False,
+    Bs, rs = sorted(S.B.unique()), sorted(S.col.unique())
+    absolute = bool(S.absolute.iloc[0])
+    fig, axes = plt.subplots(nrows, len(Bs), figsize=(max(3.0, 0.45 * len(rs)) * len(Bs), row_h * nrows + 0.9),
+                             sharex=True, squeeze=False,
                              layout="constrained")
     pos = {r: k for k, r in enumerate(rs)}  # evenly spaced categories, so 0.9 and 1.1 do not collide
-    split = next((k - 0.5 for k, r in enumerate(rs) if r > 1 and k > 0 and rs[k - 1] < 1), None)
+    split = None if absolute else next((k - 0.5 for k, r in enumerate(rs) if r > 1 and k > 0 and rs[k - 1] < 1), None)
     for j, B in enumerate(Bs):
         axes[0, j].set_title(f"B = {B}", color=TEXT)
         for ax in axes[:, j]:
             if split is not None:
                 ax.axvline(split, color=TEXT2, lw=1, ls=":")
-        axes[-1, j].set_xticks(range(len(rs)), [f"{r:g}" for r in rs])
-        axes[-1, j].set_xlabel(r"$\eta/\eta_{crit}(B)$")
+        axes[-1, j].set_xticks(range(len(rs)), [f"{r:g}" for r in rs], rotation=45 if len(rs) > 7 else 0)
+        axes[-1, j].set_xlabel(r"$\eta$" if absolute else r"$\eta/\eta_{crit}(B)$")
     if split is not None:
         axes[0, -1].annotate(r"$\eta_{crit}$", (split, 1), xycoords=("data", "axes fraction"), xytext=(3, -12),
                              textcoords="offset points", color=TEXT2, fontsize=9)
@@ -220,10 +233,10 @@ def fig_summary_training(S, out):
     S = S[S.window == "late"]
     fig, axes, Bs, pos = summary_axes(S, 3, "Late window (last 20% of each run's updates), medians")
     for j, B in enumerate(Bs):
-        sb = S[S.B == B].sort_values("lr_ratio")
+        sb = S[S.B == B].sort_values("col")
         for v in DRAW_ORDER:
             x = sb[sb.variant == v]
-            xs = x.lr_ratio.map(pos)
+            xs = x.col.map(pos)
             y = x.loss.clip(lower=LOSS_FLOOR)
             low = x.loss < LOSS_FLOOR
             axes[0, j].plot(xs, y, "-", color=VCOLOR[v], lw=1.8 if v == "full" else 1.2)
@@ -232,7 +245,7 @@ def fig_summary_training(S, out):
             axes[1, j].plot(xs, x.lr_sharp, "o-", color=VCOLOR[v], ms=4.5, lw=1.8 if v == "full" else 1.2)
         full = sb[sb.variant == "full"]
         for k in COMPS:
-            axes[2, j].plot(full.lr_ratio.map(pos), full[f"frac_{k}"], "o-", color=ACOLOR[k], ms=4.5)
+            axes[2, j].plot(full.col.map(pos), full[f"frac_{k}"], "o-", color=ACOLOR[k], ms=4.5)
         axes[0, j].set_yscale("log"); decade_ticks(axes[0, j]); axes[0, j].set_ylim(LOSS_FLOOR / 3, 30)
         axes[1, j].set_ylim(0, 2.6); ref(axes[1, j], 2.0, "2")
         axes[2, j].set_ylim(-0.03, 1.03)
@@ -253,8 +266,8 @@ def fig_summary_hyp(S, window, out, fname):
     fig, axes, Bs, pos = summary_axes(S, 3, f"Hypothetical ablated updates during the full run, {window} window "
                                             f"({lo:.0%}-{hi:.0%} of updates), medians")
     for j, B in enumerate(Bs):
-        x = S[S.B == B].sort_values("lr_ratio")
-        xs = x.lr_ratio.map(pos)
+        x = S[S.B == B].sort_values("col")
+        xs = x.col.map(pos)
         def clipped(ax, y, color, lims, lw=1.2):
             yc = y.clip(*lims)
             off = y > lims[1]
@@ -300,7 +313,8 @@ def fig_final_loss(cells, out):
         ax.plot(r, to_axis(last), "o-", color=colors[B], lw=1.8, ms=6.5, label=f"B = {B}")
         ax.vlines(r, to_axis(lo), to_axis(hi), color=colors[B], lw=5, alpha=0.3)
     ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xticks(rs, [f"{x:g}" for x in rs]); ax.xaxis.set_minor_formatter(NullFormatter())
+    ticks = rs if len(rs) <= 7 else [x for x in (0.1, 0.25, 0.5, 1, 2, 4, 8) if rs[0] <= x <= rs[-1]]
+    ax.set_xticks(ticks, [f"{x:g}" for x in ticks]); ax.xaxis.set_minor_formatter(NullFormatter())
     yt = [zero_at] + [10.0 ** e for e in range(-30, 1, 5)]
     ax.set_yticks(yt, ["0"] + [rf"$10^{{{e}}}$" if e else "1" for e in range(-30, 1, 5)])
     ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
@@ -318,14 +332,49 @@ def fig_final_loss(cells, out):
     plt.close(fig)
 
 
+def fig_final_loss_vs_B(cells, out):
+    """Absolute-lr sweep: final excess loss against B at fixed lr, full (solid) and no-noise (dashed); dotted line where
+    lr = eta_crit(B). Values below 1e-30 are drawn as 0."""
+    floor, zero_at = 1e-30, 1e-33
+    lrs = sorted({c["lr"] for c in cells})
+    shades = [BLUES[k] for k in np.linspace(0, len(BLUES) - 1, len(lrs)).round().astype(int)]
+    colors = dict(zip(lrs, shades))
+    to_axis = lambda v: np.where(np.asarray(v) < floor, zero_at, v)
+    eta_B = cells[0]["eta_crit"] * cells[0]["B"]  # eta_crit(B) = eta_B / B
+    fig, ax = plt.subplots(figsize=(7.5, 4.5), layout="constrained")
+    for lr in lrs:
+        cl = sorted((c for c in cells if c["lr"] == lr), key=lambda c: c["B"])
+        for v, ls, mfc in (("full", "-", None), ("no-noise", "--", "white")):
+            pts = [(c["B"], c["m"][v].loss.iloc[-1]) for c in cl if v in c["m"] and len(c["m"][v])]
+            if pts:
+                B, last = map(np.array, zip(*pts))
+                ax.plot(B, to_axis(last), ls, marker="o", color=colors[lr], mfc=mfc or colors[lr], lw=1.8, ms=6)
+        ax.axvline(eta_B / lr, color=colors[lr], lw=1, ls=":")
+    ax.set_xscale("log"); ax.set_yscale("log")
+    yt = [zero_at] + [10.0 ** e for e in range(-30, 1, 5)]
+    ax.set_yticks(yt, ["0"] + [rf"$10^{{{e}}}$" if e else "1" for e in range(-30, 1, 5)])
+    ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    ax.set_ylim(zero_at / 5, 10)
+    ax.axhline(np.sqrt(zero_at * floor), color=TEXT2, lw=0.8, ls=(0, (2, 2)))
+    ax.set_xlabel("batch size B")
+    ax.set_ylabel(r"excess loss at the last update ($< 10^{-30}$ shown as 0)")
+    ax.set_title(r"Fixed $\eta$, growing B: full (solid) vs no-noise (dashed); dotted: B where $\eta = \eta_{crit}(B)$",
+                 color=TEXT, fontsize=10.5)
+    handles = [plt.Line2D([], [], color=colors[lr], lw=2.5) for lr in lrs]
+    handles += [plt.Line2D([], [], color=TEXT2, ls="-", lw=1.8), plt.Line2D([], [], color=TEXT2, ls="--", lw=1.8)]
+    ax.legend(handles, [rf"$\eta$ = {lr:g}" for lr in lrs] + ["full", "no-noise"], loc="center right", frameon=False)
+    fig.savefig(out / "10_final_loss_full.png", dpi=130)
+    plt.close(fig)
+
+
 def fig_shares_variants(cells, B, out):
     cb = [c for c in cells if c["B"] == B]
-    rs = sorted({c["r"] for c in cb})
+    rs = sorted({c["col"] for c in cb})
     fig, axes = plt.subplots(len(VARIANTS), len(rs), figsize=(2.75 * len(rs), 1.9 * len(VARIANTS) + 0.9), sharex=True,
                              sharey=True, squeeze=False, layout="constrained")
     for j, r in enumerate(rs):
-        c = next(c for c in cb if c["r"] == r)
-        axes[0, j].set_title(rf"$\eta = {r:g}\,\eta_{{crit}}$", color=TEXT)
+        c = next(c for c in cb if c["col"] == r)
+        axes[0, j].set_title(col_title(c), color=TEXT)
         for i, v in enumerate(VARIANTS):
             df = c["m"].get(v)
             if df is None or df.empty:
@@ -346,6 +395,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--name", required=True, help="figure folder under figures/")
+    ap.add_argument("--cols", type=float, nargs="*", help="columns (lr / eta_crit, or lr) of the over-training figures")
     args = ap.parse_args()
     cells = [load_cell(d) for d in sorted(args.root.iterdir()) if (d / "status.json").exists()
              and json.loads((d / "status.json").read_text()).get("status") == "completed"]
@@ -355,6 +405,11 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     for p in list(out.glob("*.png")) + list(out.glob("*.csv")):
         p.unlink()
+    all_cells = cells
+    if args.cols:
+        cells = [c for c in cells if any(np.isclose(c["col"], x) for x in args.cols)]
+        if not cells:
+            sys.exit(f"no cells with columns {args.cols}")
     fig_loss(cells, out)
     fig_sharpness(cells, out)
     fig_shares(cells, out)
@@ -367,14 +422,15 @@ def main():
     fig_hyp(cells, out, "loss_ratio", "6_hyp_loss_ratio.png",
             r"Online, during the full run: one-step loss ratio $R(W_t+D)/R(W_t)$ (< 1: the step lowers the loss; "
             r"axis clipped at $10^4$)", "loss ratio", yscale="log", ylim=LOSS_RATIO_CLIP, refline=(1.0, "1"))
+    for B in sorted({c["B"] for c in cells}):
+        fig_shares_variants(cells, B, out)
+    cells = all_cells
     S = window_medians(cells)
     S.to_csv(out / "summary.csv", index=False)
     fig_summary_training(S, out)
     fig_summary_hyp(S, "late", out, "8_summary_hypothetical_late.png")
     fig_summary_hyp(S, "early", out, "9_summary_hypothetical_early.png")
-    fig_final_loss(cells, out)
-    for B in sorted({c["B"] for c in cells}):
-        fig_shares_variants(cells, B, out)
+    (fig_final_loss_vs_B if cells[0]["absolute"] else fig_final_loss)(cells, out)
     checks = pd.DataFrame([dict(cell=c["id"], **{k: (json.dumps(v) if isinstance(v, dict) else v)
                                                  for k, v in c["status"]["checks"].items()}) for c in cells])
     checks.to_csv(out / "checks.csv", index=False)

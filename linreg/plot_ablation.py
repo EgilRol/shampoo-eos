@@ -16,8 +16,7 @@ Summaries against lr / eta_crit (one column per B, medians over a window of each
   8_summary_hypothetical_late.png     late window (last 20%): norm ratio, angle, loss ratio of D_a
   9_summary_hypothetical_early.png    early window (first 10%), same panels
   10_final_loss_full.png              full optimizer: excess loss at its last update against lr / eta_crit, one line
-                                      per B; bar = min-max over the last 10% of updates (the period-2 oscillation);
-                                      hollow = stopped early at the underflow guard
+                                      per B; bar = min-max over the last 10% of updates; values < 1e-30 drawn as 0
 Details: shares_variants_B<B>.png (shares tracked by every variant, rows = variant); summary.csv; checks.csv.
 """
 import argparse
@@ -282,45 +281,39 @@ def fig_summary_hyp(S, window, out, fname):
 
 
 def fig_final_loss(cells, out):
-    """Left: every lr (below eta_crit the value only says how far the geometric decay got in `steps` updates).
-    Right: lr > eta_crit only, where the run settles into the edge-of-stability oscillation."""
+    """Excess loss at the final update of the full optimizer against lr / eta_crit; values below 1e-30 are drawn as 0
+    (a separate level at the bottom of the log axis)."""
+    floor, zero_at = 1e-30, 1e-33
     Bs = sorted({c["B"] for c in cells})
     shades = [BLUES[k] for k in np.linspace(0, len(BLUES) - 1, len(Bs)).round().astype(int)]
     colors = dict(zip(Bs, shades))
     rs = sorted({c["r"] for c in cells})
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.3), layout="constrained", gridspec_kw=dict(width_ratios=[1.15, 1]))
-    for k, ax in enumerate(axes):
-        keep = (lambda r: True) if k == 0 else (lambda r: r > 1)
-        for B in Bs:
-            recs = []
-            for c in sorted((c for c in cells if c["B"] == B and keep(c["r"])), key=lambda c: c["r"]):
-                df = c["m"]["full"]
-                tail = df.loss.iloc[-max(1, len(df) // 10):]
-                recs.append((c["r"], df.loss.iloc[-1], tail.min(), tail.max(), vstatus(c, "full")))
-            if not recs:
-                continue
-            r, last, lo, hi, st = map(np.array, zip(*recs))
-            ax.plot(r, last, "-", color=colors[B], lw=1.8, label=f"B = {B}")
-            ax.vlines(r, lo, hi, color=colors[B], lw=5, alpha=0.3)
-            stopped = st == "converged"
-            ax.plot(r[~stopped], last[~stopped], "o", color=colors[B], ms=6.5)
-            ax.plot(r[stopped], last[stopped], "o", mfc="white", mec=colors[B], mew=1.8, ms=6.5)
-        ticks = [x for x in rs if keep(x)]
-        ax.set_xscale("log"); ax.set_yscale("log")
-        ax.set_xticks(ticks, [f"{x:g}" for x in ticks]); ax.xaxis.set_minor_formatter(NullFormatter())
-        ax.yaxis.set_major_locator(LogLocator(base=10, numticks=8)); ax.yaxis.set_minor_formatter(NullFormatter())
-        ax.set_xlabel(r"$\eta/\eta_{crit}(B)$")
-        if k == 0:
-            ax.axvline(1.0, color=TEXT2, lw=1, ls=":")
-            ax.annotate(r"$\eta_{crit}$", (1.0, 0.5), xycoords=("data", "axes fraction"), xytext=(4, 0),
-                        textcoords="offset points", color=TEXT2, fontsize=9)
-            ax.set_ylabel("excess loss at the last update")
-            ax.set_title("all learning rates", color=TEXT)
-        else:
-            ax.set_title(r"zoom: $\eta > \eta_{crit}$ (edge-of-stability oscillation)", color=TEXT)
-            ax.legend(loc="lower right", frameon=False)
-    fig.suptitle("Full optimizer: excess loss at the final update.  Bar = min-max over the last 10% of updates; "
-                 "hollow = stopped at the underflow guard", color=TEXT, fontsize=10.5)
+    to_axis = lambda v: np.where(np.asarray(v) < floor, zero_at, v)
+    fig, ax = plt.subplots(figsize=(7.5, 4.5), layout="constrained")
+    for B in Bs:
+        recs = []
+        for c in sorted((c for c in cells if c["B"] == B), key=lambda c: c["r"]):
+            df = c["m"]["full"]
+            tail = df.loss.iloc[-max(1, len(df) // 10):]
+            recs.append((c["r"], df.loss.iloc[-1], tail.min(), tail.max()))
+        r, last, lo, hi = map(np.array, zip(*recs))
+        ax.plot(r, to_axis(last), "o-", color=colors[B], lw=1.8, ms=6.5, label=f"B = {B}")
+        ax.vlines(r, to_axis(lo), to_axis(hi), color=colors[B], lw=5, alpha=0.3)
+    ax.set_xscale("log"); ax.set_yscale("log")
+    ax.set_xticks(rs, [f"{x:g}" for x in rs]); ax.xaxis.set_minor_formatter(NullFormatter())
+    yt = [zero_at] + [10.0 ** e for e in range(-30, 1, 5)]
+    ax.set_yticks(yt, ["0"] + [rf"$10^{{{e}}}$" if e else "1" for e in range(-30, 1, 5)])
+    ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    ax.set_ylim(zero_at / 5, 10)
+    ax.axhspan(zero_at * 3, floor / 3, color="white", zorder=0)  # visual gap between "0" and 1e-30
+    ax.axhline(np.sqrt(zero_at * floor), color=TEXT2, lw=0.8, ls=(0, (2, 2)))
+    ax.axvline(1.0, color=TEXT2, lw=1, ls=":")
+    ax.annotate(r"$\eta_{crit}$", (1.0, 0.97), xycoords=("data", "axes fraction"), xytext=(-4, 0), ha="right",
+                va="top", textcoords="offset points", color=TEXT2, fontsize=9)
+    ax.set_xlabel(r"$\eta/\eta_{crit}(B)$")
+    ax.set_ylabel(r"excess loss at the last update ($< 10^{-30}$ shown as 0)")
+    ax.set_title("Full optimizer: final excess loss (bar: min-max over the last 10% of updates)", color=TEXT, fontsize=10.5)
+    ax.legend(loc="center right", frameon=False)
     fig.savefig(out / "10_final_loss_full.png", dpi=130)
     plt.close(fig)
 

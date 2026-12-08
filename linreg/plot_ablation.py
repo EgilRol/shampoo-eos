@@ -7,8 +7,8 @@ Every "over training" figure has the same layout: rows = batch size B, columns =
 for a sweep run with --lrs). --cols restricts those figures to some columns (the summaries always use every cell).
   1_loss.png              excess loss of the four variants
   2_sharpness.png         lr * lambda_max(P_t H) of the four variants (linear axis, clipped at 4), reference 2
-  3_shares.png            full optimizer: share of each EMA component in tr L_t (tr R_t has identical shares:
-                          every component's trace is the same expectation of ||G||_F^2 on both sides)
+  3_shares.png            full optimizer: share of each EMA component in tr L_t over the first 2000 updates (tr R_t
+                          has identical shares: every component's trace is the same expectation of ||G||_F^2)
   4_hyp_norm_ratio.png    online, during the full run: ||D_a|| / ||D|| for each ablation a
   5_hyp_angle.png         angle between D_a and the full update D
   6_hyp_loss_ratio.png    one-step loss ratio R(W_t + D_a) / R(W_t) (and the full D); < 1 means the step lowers the loss
@@ -46,6 +46,8 @@ COMPS = ["noise", "sampling", "mean"]
 VCOLOR = {"full": TEXT, "no-noise": SERIES[0], "no-sampling": SERIES[1], "no-mean": SERIES[2]}
 ACOLOR = {"noise": SERIES[0], "sampling": SERIES[1], "mean": SERIES[2]}  # ablation a <-> variant no-<a>
 SHARE_COLOR = {"noise": "#9cc3ef", "sampling": "#f7b48f", "mean": "#7fdcc9"}
+SHARE_FILL = {"noise": "#5b9de6", "sampling": "#f6955e", "mean": "#3cc9a9"}  # 3_shares.png (write-up figure)
+SHARES_XMAX = 2000  # 3_shares.png shows the first 2000 updates (the shares have settled by then)
 WINDOWS = {"early": (0.0, 0.1), "late": (0.8, 1.0)}
 LOSS_FLOOR = 1e-12  # display floor for the loss: below it a run has effectively converged
 RATIO_CLIP = (0.3, 1e3)  # norm-ratio axis; removing noise sends the ratio -> infinity as W -> 0 (marked off scale)
@@ -76,7 +78,7 @@ def loss_top(cells, variants=VARIANTS):
 
 
 def col_title(c):
-    return rf"$\eta = {c['lr']:g}$" if c["absolute"] else rf"$\eta = {c['r']:g}\,\eta_{{crit}}$"
+    return rf"$\eta = {c['lr']:g}$" if c["absolute"] else rf"$\eta = {c['r']:g}\,\eta_{{\mathrm{{crit}}}}$"
 
 
 def vstatus(c, v):
@@ -193,13 +195,40 @@ def fig_sharpness(cells, out):
                   ylim=(0, 4), refline=(2.0, "2"), legend_args=(VARIANTS, VCOLOR))
 
 
-def fig_shares(cells, out):
-    def draw(ax, c):
-        df = c["m"]["full"]
-        ax.stackplot(df.step, *[df[f"frac_L_{k}"] for k in COMPS], colors=[SHARE_COLOR[k] for k in COMPS], lw=0)
-    Bs = sorted({c["B"] for c in cells})
-    training_grid(cells, "Full optimizer: share of each EMA component in tr $L_t$ (identical for tr $R_t$)", draw,
-                  "share", "3_shares.png", out, ylim=(0, 1), legend_args=(COMPS, SHARE_COLOR))
+def fig_shares(cells, out, xmax=SHARES_XMAX):
+    """Full optimizer: stacked shares of the EMA components in tr L_t (identical for tr R_t), first xmax updates."""
+    Bs, rs = sorted({c["B"] for c in cells}), sorted({c["col"] for c in cells})
+    fig, axes = plt.subplots(len(Bs), len(rs), figsize=(2.3 * len(rs) + 0.6, 1.85 * len(Bs) + 1.0), sharex=True,
+                             sharey=True, squeeze=False, layout="constrained")
+    for i, B in enumerate(Bs):
+        for j, r in enumerate(rs):
+            ax = axes[i, j]
+            ax.grid(False)
+            ax.spines[["left", "bottom"]].set_visible(False)
+            c = next((c for c in cells if c["B"] == B and c["col"] == r), None)
+            if c is not None:
+                df = c["m"]["full"]
+                df = df[df.step <= xmax]
+                if df.step.iloc[-1] < xmax:  # stopped at the loss underflow guard (W ~ 0): hold the last shares
+                    df = pd.concat([df, df.iloc[[-1]].assign(step=xmax)])
+                ax.stackplot(df.step, *[df[f"frac_L_{k}"] for k in COMPS], colors=[SHARE_FILL[k] for k in COMPS],
+                             edgecolor="white", lw=0.4)
+            ax.set_xlim(0, xmax)
+            ax.set_ylim(0, 1)
+            ax.set_xticks([0, xmax // 2, xmax])
+            ax.set_yticks([0, 0.5, 1], ["0", "0.5", "1"])
+            ax.tick_params(length=0, pad=3)
+            if i == 0:
+                ax.set_title(col_title(next(c for c in cells if c["col"] == r)), color=TEXT)
+            if j == 0:
+                ax.set_ylabel(f"B = {fmt_B(B)}", color=TEXT)
+            if i == len(Bs) - 1:
+                ax.set_xlabel("step", color=TEXT)
+    fig.suptitle(r"Share of each component in $\mathrm{tr}(L_t)$", color=TEXT, fontsize=12)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=SHARE_FILL[k]) for k in COMPS]
+    fig.legend(handles, COMPS, loc="outside lower center", ncol=len(COMPS), frameon=False, handlelength=1.2)
+    fig.savefig(out / "3_shares.png", dpi=200)
+    plt.close(fig)
 
 
 def fig_hyp(cells, out, key, fname, title, ylabel, **kw):
